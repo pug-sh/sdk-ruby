@@ -310,9 +310,26 @@ class ClientTest < Minitest::Test
     assert_equal 2, logs.errors.grep(/anonymous_id/).size
   end
 
-  def test_identify_names_the_reserved_prefix
-    client.identify("cookieless-abc")
-    assert_match(/external_id must not start with the reserved 'cookieless-' prefix/, logs.errors.last)
+  def test_identify_names_the_reserved_prefixes
+    pug = client
+    %w[cookieless crawler].each do |prefix|
+      pug.identify("#{prefix}-abc")
+      assert_match(/external_id must not start with the reserved '#{prefix}-' prefix/, logs.errors.last)
+    end
+  end
+
+  def test_identify_drops_ids_holding_a_nul
+    pug = client
+    rpc = stub_rpc(pug)
+    pug.identify("user\u0000")
+    pug.identify("user_1", nil, anonymous_id: "anon-\u0000")
+    pug.identify("user_1", nil, device_id: "d\u0000")
+    pug.flush(timeout: 5)
+    assert_empty rpc.recorded
+    expected = %w[external_id anonymous_id device_id].map do |id|
+      "[Pug SDK] Invalid identify request: #{id}: #{id} must not contain a NUL character [#{id}.no_nul]"
+    end
+    assert_equal expected, logs.errors
   end
 
   # A non-Hash would otherwise reach the server as an empty Struct.
