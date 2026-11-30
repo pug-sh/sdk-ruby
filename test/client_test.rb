@@ -7,6 +7,7 @@ class ClientTest < Minitest::Test
   include Pug::TestSupport
 
   BatchCreateResponse = Pug::Proto::Sdk::Events::V1::BatchCreateResponse
+  BatchIdentifyResponse = Pug::Proto::Sdk::Profiles::V1::BatchIdentifyResponse
   UNIMPLEMENTED = Pug::Error.new("HTTP 404", code: :unimplemented)
 
   def teardown
@@ -127,12 +128,16 @@ class ClientTest < Minitest::Test
     assert_equal ["José"], sent_events(pug, rpc).map(&:distinct_id)
   end
 
-  def test_track_drops_a_distinct_id_with_the_reserved_prefix
+  def test_track_drops_a_distinct_id_with_a_reserved_prefix
     pug = client
-    rpc = stub_rpc(pug) { BatchCreateResponse.new }
-    pug.track("cookieless-abc", "my.custom")
+    rpc = stub_rpc(pug)
+    %w[cookieless crawler].each do |prefix|
+      pug.track("#{prefix}-abc", "my.custom")
+      pug.track("#{prefix}-abc", "feature_used", feature_id: "x")
+      assert_equal 2, logs.errors.grep(/reserved '#{prefix}-' prefix/).size
+    end
     assert_empty sent_events(pug, rpc)
-    assert_match(/reserved 'cookieless-' prefix/, logs.errors.last)
+    assert_equal 4, logs.errors.size
   end
 
   def test_track_refuses_a_bad_kind_or_properties
@@ -278,6 +283,23 @@ class ClientTest < Minitest::Test
     assert_match(/Permanent error, 1 identify dropped/, logs.errors.last)
   end
 
+  def test_identifies_the_server_refused_go_to_on_error_without_retry
+    failures = Queue.new
+    pug = client(on_error: ->(error, lost) { failures << [error, lost] })
+    invalid = [{ index: 0, violations: ["traits: bad"] }]
+    rpc = stub_rpc(pug) { BatchIdentifyResponse.new(accepted: 1, invalid_identifies: invalid) }
+    pug.identify("user_1")
+    pug.identify("user_2")
+    pug.flush(timeout: 5)
+    pug.flush(timeout: 5)
+    assert_equal [:batch_identify], rpc.recorded.map(&:first)
+    error, lost = failures.pop(timeout: 5)
+    assert_empty failures
+    assert_equal [[], ["user_1"]], [lost.events, lost.identifies.map(&:external_id)]
+    assert_equal :invalid_argument, error.code
+    assert_equal 'invalid_argument: server refused 1 of 2 identifies: "user_1": traits: bad', error.message
+  end
+
   def test_logs_events_the_server_dropped
     pug = client
     reasons = { "day_out_of_range" => 2 }
@@ -285,6 +307,43 @@ class ClientTest < Minitest::Test
     3.times { pug.track("u", "my.custom") }
     pug.flush(timeout: 5)
     assert_equal ["[Pug SDK] Server dropped 2 of 3 event(s): #{reasons}"], logs.warnings
+  end
+
+  def test_events_the_server_refused_go_to_on_error_without_retry
+    failures = Queue.new
+    pug = client(on_error: ->(error, lost) { failures << [error, lost] })
+    invalid = [{ index: 1, violations: ["event.kind: too long", "event: nope"] }]
+    response = BatchCreateResponse.new(accepted: 1, dropped: 2, invalid_events: invalid,
+                                       dropped_by_reason: { "invalid_event" => 1, "salt_unavailable" => 1 })
+    rpc = stub_rpc(pug) { response }
+    %w[first second third].each { |kind| pug.track("u", kind) }
+    pug.flush(timeout: 5)
+    pug.flush(timeout: 5)
+    sent = rpc.recorded.flat_map { |_, request| request.events.to_a }
+    assert_equal %w[first second third], sent.map(&:kind)
+    error, lost = failures.pop(timeout: 5)
+    assert_empty failures
+    assert_equal [sent[1]], lost.events
+    assert_equal :invalid_argument, error.code
+    assert_equal 'invalid_argument: server refused 1 of 3 events: "second": event.kind: too long; event: nope',
+                 error.message
+    assert_equal ["[Pug SDK] Server dropped 2 of 3 event(s): #{response.dropped_by_reason.to_h}"], logs.warnings
+    assert_equal ["[Pug SDK] Permanent error, 1 event dropped (will NOT retry): Pug::Error: #{error.message}"],
+                 logs.errors
+  end
+
+  # Indexes come from the server, so one past the batch refuses nothing.
+  def test_a_refusal_names_the_first_three
+    failures = Queue.new
+    pug = client(on_error: ->(error, lost) { failures << [error, lost] })
+    invalid = [0, 2, 3, 4, 5, 9].map { |index| { index: index, violations: ["bad"] } }
+    stub_rpc(pug) { BatchCreateResponse.new(invalid_events: invalid) }
+    6.times { |i| pug.track("u", "kind.#{i}") }
+    pug.flush(timeout: 5)
+    error, lost = failures.pop(timeout: 5)
+    assert_equal %w[kind.0 kind.2 kind.3 kind.4 kind.5], lost.events.map(&:kind)
+    assert_equal 'invalid_argument: server refused 5 of 6 events: "kind.0": bad | "kind.2": bad | "kind.3": bad | ' \
+                 "and 2 more", error.message
   end
 
   def test_identify_is_raise_free_and_logs_an_invalid_external_id
@@ -310,9 +369,26 @@ class ClientTest < Minitest::Test
     assert_equal 2, logs.errors.grep(/anonymous_id/).size
   end
 
-  def test_identify_names_the_reserved_prefix
-    client.identify("cookieless-abc")
-    assert_match(/external_id must not start with the reserved 'cookieless-' prefix/, logs.errors.last)
+  def test_identify_names_the_reserved_prefixes
+    pug = client
+    %w[cookieless crawler].each do |prefix|
+      pug.identify("#{prefix}-abc")
+      assert_match(/external_id must not start with the reserved '#{prefix}-' prefix/, logs.errors.last)
+    end
+  end
+
+  def test_identify_drops_ids_holding_a_nul
+    pug = client
+    rpc = stub_rpc(pug)
+    pug.identify("user\u0000")
+    pug.identify("user_1", nil, anonymous_id: "anon-\u0000")
+    pug.identify("user_1", nil, device_id: "d\u0000")
+    pug.flush(timeout: 5)
+    assert_empty rpc.recorded
+    expected = %w[external_id anonymous_id device_id].map do |id|
+      "[Pug SDK] Invalid identify request: #{id}: #{id} must not contain a NUL character [#{id}.no_nul]"
+    end
+    assert_equal expected, logs.errors
   end
 
   # A non-Hash would otherwise reach the server as an empty Struct.
@@ -539,7 +615,9 @@ class ClientTest < Minitest::Test
     failures = Queue.new
     pug = client(on_error: ->(error, lost) { failures << [error, lost] })
     gate = Queue.new
-    rpc = stub_rpc(pug) { |name, _| name == :batch_create ? BatchCreateResponse.new : gate.pop }
+    rpc = stub_rpc(pug) do |name, _|
+      name == :batch_create ? BatchCreateResponse.new : gate.pop && BatchIdentifyResponse.new
+    end
     pug.track("u", "my.custom")
     pug.identify("user_1")
     identify_queue = pug.instance_variable_get(:@identify_queue)

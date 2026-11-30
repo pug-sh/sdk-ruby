@@ -60,7 +60,7 @@ class ValidatorTest < Minitest::Test
 
   # A rule the validator can't evaluate would otherwise go silently unenforced.
   def test_supports_every_rule_on_the_schemas_the_sdk_validates
-    roots = [Pug::Proto::Sdk::Events::V1::Event, Pug::Proto::Sdk::Profiles::V1::IdentifyRequest,
+    roots = [Pug::Proto::Sdk::Events::V1::IncomingEvent, Pug::Proto::Sdk::Profiles::V1::IdentifyRequest,
              *Pug::WellKnown::CATALOG.values]
     assert_empty(roots.flat_map { |klass| V.unsupported_rules(klass.descriptor) })
   end
@@ -148,6 +148,33 @@ class ValidatorTest < Minitest::Test
     assert_empty violations(rules, :duration, Rational(1))
     assert_equal ["f: value must be greater than or equal to 0s and less than 1.5s [duration.gte_lt]"],
                  violations(rules, :duration, Rational(3, 2))
+  end
+
+  def test_identity_is_required_unless_cookieless_or_a_crawler_request
+    event = lambda do |**fields|
+      Pug::Proto::Sdk::Events::V1::Event.new(event_id: Pug::TestSupport::UUID, kind: "k", occur_time: Time.now,
+                                             **fields)
+    end
+    assert_empty V.validate(event.call(cookieless: true))
+    assert_empty V.validate(event.call(kind: "crawler_request"))
+    assert_empty V.validate(event.call(distinct_id: "u", session_id: Pug::TestSupport::UUID))
+    assert_equal ["distinct_id and session_id are required unless cookieless is true or kind is crawler_request " \
+                  "[event.identity_required_unless_cookieless]"],
+                 V.validate(event.call(distinct_id: "u")).map(&:to_s)
+  end
+
+  # Quirks included, these match protovalidate-go, which the server runs.
+  def test_ip_rule
+    client = ->(ip) { Pug::Proto::Sdk::Events::V1::Client.new(ip: ip, user_agent: "ua") }
+    ["", "0.0.0.0", "255.255.255.255", "::", "::1", "2001:0DB8:ABCD:0012::0", "1:2:3:4:5:6:7:8", "fe80::a%en1",
+     "::ffff:192.0.2.1", "1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:7::1.2.3.4", "1::2:%en1"].each do |ip|
+      assert_empty V.validate(client.call(ip)), ip
+    end
+    ["localhost", " ::1", "256.0.0.1", "01.2.3.4", "1.2.3", "1.2.3.4.5", "1.2.3.4/32", "[::1]", "::/0", "1::2::3",
+     ":::", ":1::", "1:", "12345::", "1:2:3:4:5:6:7:8:9", "::1:2:3:4:5:6:7:8", "fe80::a%",
+     "::ffff:1.2.3.4%en1", "::1.2.3.04"].each do |ip|
+      assert_equal ["ip: ip must be an IP address [client.ip]"], V.validate(client.call(ip)).map(&:to_s), ip
+    end
   end
 
   def test_formats_violations_like_protovalidate

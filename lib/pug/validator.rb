@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "strscan"
 require "time"
 require_relative "proto"
 
@@ -51,6 +52,9 @@ module Pug
 
     UUID = /\A\h{8}-\h{4}-\h{4}-\h{4}-\h{12}\z/
     TUUID = /\A\h{32}\z/
+    OCTET = /25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]/
+    IPV4 = /\A#{OCTET}(?:\.#{OCTET}){3}\z/
+    CRAWLED_URL = %r{\Ahttps?://[^/?#]+}
     NANOS = 1_000_000_000
     BOUNDS = { lt: "less than", lte: "less than or equal to", gt: "greater than",
                gte: "greater than or equal to" }.freeze
@@ -63,10 +67,38 @@ module Pug
         ->(event) { event.auto_properties.keys.all? { |key| key.start_with?("$") } },
       "this.custom_properties.all(key, !key.startsWith('$'))" =>
         ->(event) { event.custom_properties.keys.none? { |key| key.start_with?("$") } },
-      "this.cookieless || (this.distinct_id != '' && this.session_id != '')" =>
-        ->(event) { event.cookieless || (event.distinct_id != "" && event.session_id != "") },
+      "this.cookieless || this.kind == 'crawler_request' || (this.distinct_id != '' && this.session_id != '')" =>
+        lambda do |event|
+          event.cookieless || event.kind == "crawler_request" || (event.distinct_id != "" && event.session_id != "")
+        end,
       "!this.startsWith('cookieless-')" =>
-        ->(value) { !value.start_with?("cookieless-") }
+        ->(value) { !value.start_with?("cookieless-") },
+      "!this.startsWith('crawler-')" =>
+        ->(value) { !value.start_with?("crawler-") },
+      "!this.contains('\\u0000')" =>
+        ->(value) { !value.include?("\u0000") },
+      "this == '' || this.isIp()" =>
+        ->(value) { value.empty? || ip?(value) },
+      "!this.cookieless || (this.distinct_id == '' && this.session_id == '')" =>
+        ->(event) { !event.cookieless || (event.distinct_id == "" && event.session_id == "") },
+      "!this.distinct_id.startsWith('cookieless-')" =>
+        ->(event) { !event.distinct_id.start_with?("cookieless-") },
+      "!this.distinct_id.startsWith('crawler-')" =>
+        ->(event) { !event.distinct_id.start_with?("crawler-") },
+      "!has(this.client) || this.kind == 'crawler_request'" =>
+        ->(event) { event.client.nil? || event.kind == "crawler_request" },
+      "this.kind != 'crawler_request' || (has(this.client) && '$url' in this.auto_properties && " \
+      "this.auto_properties['$url'].string_value.matches('^https?://[^/?#]+'))" =>
+        lambda do |event|
+          next true unless event.kind == "crawler_request"
+
+          url = event.auto_properties["$url"]
+          !event.client.nil? && !url.nil? && CRAWLED_URL.match?(url.string_value)
+        end,
+      "this.kind != 'crawler_request' || (this.distinct_id == '' && this.session_id == '' && !this.cookieless)" =>
+        lambda do |event|
+          event.kind != "crawler_request" || (event.distinct_id == "" && event.session_id == "" && !event.cookieless)
+        end
     }.freeze
 
     @plans = {}.freeze
@@ -470,6 +502,39 @@ module Pug
         source << char
       end
       source
+    end
+
+    # isIp() as protovalidate-go's parser has it, quirks included, so the SDK agrees with the
+    # server: a dotted quad after "::" isn't counted against the eight pieces, and a zone id may
+    # follow a trailing colon.
+    def ip?(value)
+      IPV4.match?(value) || ipv6?(value)
+    end
+
+    def ipv6?(value)
+      scanner = StringScanner.new(value)
+      pieces = 0
+      compressed = false
+      until scanner.eos?
+        if (compressed || pieces == 6) && (dotted = scanner.scan(/[0-9.]{7,}/))
+          return IPV4.match?(dotted) && scanner.eos?
+        elsif (hex = scanner.scan(/\h+/))
+          return false if hex.length > 4
+
+          pieces += 1
+        elsif scanner.skip(/::/)
+          return false if compressed || scanner.match?(/:/)
+
+          compressed = true
+        elsif scanner.skip(/:/)
+          return false if scanner.pos == 1 || scanner.eos?
+        elsif scanner.skip(/%./m)
+          scanner.terminate
+        else
+          return false
+        end
+      end
+      compressed ? pieces < 8 : pieces == 8
     end
   end
 end

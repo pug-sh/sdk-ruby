@@ -58,8 +58,11 @@ pug.close
   queued and retries `max_wait` after the failure, but no sooner than a second; a permanent one (a
   fixed set of client-error Connect codes, plus any non-transport error) dead-letters them via
   `on_error`. `close` drains and reports anything still undelivered through `on_error` and the log.
-  Events the server drops from a batch it accepts (`BatchCreateResponse.dropped`) are logged at
-  WARN.
+- **The server checks each event and identify on its own.** It refuses one that breaks a rule and
+  keeps the rest of the batch. The refused ones go to `on_error`, without retry, with a
+  `Pug::Error` whose code is `:invalid_argument` and whose message names the first three and the
+  rules they broke. A server before v0.0.55 refuses the whole batch instead. Events it drops for
+  any other reason (`BatchCreateResponse.dropped_by_reason`) are logged at WARN.
 - **Reads are request/response and do raise** `Pug::Error`: they run in your control flow, so
   you own retry. They are not auto-retried.
 - **Well-known events** have typed, validated properties; any other `kind` is accepted as a
@@ -88,8 +91,8 @@ Pug::Client.new(
   on_error: lambda do |error, undelivered|
     # dead-letter sink for undelivered.events and undelivered.identifies, one of them empty:
     # error is a Pug::QueueOverflowError, a Pug::ClosedError, a Pug::Error with a permanent
-    # Connect code, the transient Pug::Error that failed close's last attempt, or the exception a
-    # bug raised
+    # Connect code (:invalid_argument for ones the server refused), the transient Pug::Error that
+    # failed close's last attempt, or the exception a bug raised
   end,
 )
 ```
@@ -123,7 +126,9 @@ blocking the thread that called `track` or `identify`.
 A `timeout` that isn't a number waits without one, with a warning.
 
 `distinct_id` and `external_id` are non-empty Strings, or Integers such as a record's id, sent as
-their decimal string; `session_id`, `anonymous_id` and `device_id` must be Strings. Properties go
+their decimal string; `session_id`, `anonymous_id` and `device_id` must be Strings. A
+`distinct_id` or `external_id` starting with `cookieless-` or `crawler-`, prefixes the server
+reserves for ids it derives itself, is logged and dropped. Properties go
 in a Hash, braces optional, and options follow as keywords. Without braces, a key named after an
 option sets that option, so a property with an option's name needs the braces:
 
@@ -153,7 +158,7 @@ Custom properties map by Ruby type:
 | `Float`, `BigDecimal`, `Rational`                | double (NaN and ±Infinity: dropped)       |
 | `Time`, `DateTime`, `Google::Protobuf::Timestamp`| timestamp                                 |
 | `Date`                                           | ISO 8601 date string, e.g. `"2026-10-10"` |
-| `Google::Protobuf::Duration`                     | duration string, e.g. `"1.5s"`            |
+| `Google::Protobuf::Duration`                     | duration (see below)                      |
 | `Hash`, `Array`                                  | JSON string                               |
 | `nil`                                            | omitted                                   |
 
@@ -184,6 +189,12 @@ pug.track("user_42", "video_play", video_id: "v1", position: 92.5) # a Duration 
 ```
 
 Duration fields take seconds as a number, `{ seconds:, nanos: }`, or a `Google::Protobuf::Duration`.
+The server stores a duration, from such a field or a `Google::Protobuf::Duration` custom
+property, as a number of seconds, so it can be summed and averaged. A value past Duration's
+±10,000 years drops the event with an error in a Duration field, and is skipped with a warning as
+a custom property. A self-hosted server and events worker must be at v0.0.65 or later to accept a
+duration: an older server drops the event (before v0.0.55, its whole batch), and an older events
+worker sends the whole batch to its dead-letter queue.
 
 ### Location
 

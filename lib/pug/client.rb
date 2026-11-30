@@ -21,12 +21,14 @@ module Pug
   class Client
     DEFAULT_ENDPOINT = "https://api.pugs.dev"
     DEFAULT_TIMEOUT = 10
-    RESERVED_PREFIX = "cookieless-"
     TRACK_OPTIONS = %w[timestamp session_id location].freeze
     IDENTIFY_OPTIONS = %w[anonymous_id device_id].freeze
 
     # Each identify is one NATS message, capped at 1 MiB; the margin covers envelope and headers.
     MAX_IDENTIFY_BYTES = 900 * 1024
+
+    # How many refused items an error names with their violations, as in sdk-node and sdk-go.
+    MAX_REFUSED_NAMED = 3
 
     class NotSerializable < StandardError; end
     OMITTED = Object.new.freeze
@@ -84,10 +86,6 @@ module Pug
 
       distinct_id = id_string(distinct_id, "track", "distinct_id")
       return if distinct_id.nil?
-      # The server rejects a whole batch over one such id, taking other users' events with it.
-      if distinct_id.start_with?(RESERVED_PREFIX)
-        return @log.error("track() distinct_id must not start with the reserved '#{RESERVED_PREFIX}' prefix.")
-      end
       return @log.error("track() requires a non-empty event kind String.") unless kind?(kind)
 
       properties, options = split_options(properties, options, keywords, TRACK_OPTIONS, "track")
@@ -153,10 +151,13 @@ module Pug
 
     def send_events(events)
       response = @rpc.unary(:batch_create, RPC::EventsV1::BatchCreateRequest.new(events: events))
-      # A refused event isn't an RPC error, so this is the only sign it was lost.
-      return unless response.dropped.positive?
-
-      @log.warn("Server dropped #{response.dropped} of #{events.size} event(s): #{response.dropped_by_reason.to_h}")
+      invalid = response.invalid_events
+      # A dropped event isn't an RPC error. The server names only the invalid ones, which go to
+      # on_error, so this is the only sign of the rest.
+      if response.dropped > invalid.size
+        @log.warn("Server dropped #{response.dropped} of #{events.size} event(s): #{response.dropped_by_reason.to_h}")
+      end
+      refuse(invalid, events, Batcher::EVENTS) { |event| event.kind.inspect }
     end
 
     # Falls back to one Identify per item on servers older than BatchIdentify.
@@ -171,7 +172,8 @@ module Pug
     end
 
     def batch_identify(identifies)
-      @rpc.unary(:batch_identify, RPC::SdkProfilesV1::BatchIdentifyRequest.new(identifies: identifies))
+      response = @rpc.unary(:batch_identify, RPC::SdkProfilesV1::BatchIdentifyRequest.new(identifies: identifies))
+      refuse(response.invalid_identifies, identifies, Batcher::IDENTIFIES) { |identify| identify.external_id.inspect }
       true
     rescue Error => e
       # A server without the route answers 404, which the batcher would treat as permanent.
@@ -180,6 +182,21 @@ module Pug
       @log.warn("Server has no BatchIdentify; sending identifies one at a time.")
       @unbatched = true
       false
+    end
+
+    # The server took the batch but refused these items for breaking a validation rule, and would
+    # refuse them again. They reach on_error as invalid_argument, the code a server before v0.0.55
+    # refused their whole batch with. The indexes come from the server, so one past the batch is
+    # ignored rather than crash the sender.
+    def refuse(invalid, sent, noun)
+      invalid = invalid.select { |item| item.index < sent.size }.uniq(&:index)
+      return if invalid.empty?
+
+      named = invalid.first(MAX_REFUSED_NAMED).map { |item| "#{yield sent[item.index]}: #{item.violations.join("; ")}" }
+      named << "and #{invalid.size - MAX_REFUSED_NAMED} more" if invalid.size > MAX_REFUSED_NAMED
+      error = Error.new("server refused #{invalid.size} of #{noun.count(sent.size)}: #{named.join(" | ")}",
+                        code: :invalid_argument)
+      raise Batcher::RefusedError.new(invalid.map(&:index)), cause: error
     end
 
     # A bad session id costs the event its own session, not the event.

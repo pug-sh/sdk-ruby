@@ -42,6 +42,17 @@ module Pug
       end
     end
 
+    # Lets a sink say the server kept the chunk but refused the items at `indexes`, which a retry
+    # would see refused again, so only they are dead-lettered, with the cause.
+    class RefusedError < StandardError
+      attr_reader :indexes
+
+      def initialize(indexes)
+        @indexes = indexes
+        super("refused #{indexes.size}")
+      end
+    end
+
     def self.permanent?(error)
       !error.is_a?(Error) || error.code.nil? || PERMANENT_CODES.include?(error.code)
     end
@@ -319,8 +330,12 @@ module Pug
 
     def settle(chunk, error)
       undelivered = chunk
-      if error.is_a?(PartialSendError)
+      case error
+      when PartialSendError
         undelivered = chunk.drop(error.sent)
+        error = error.cause || error
+      when RefusedError
+        undelivered = chunk.values_at(*error.indexes)
         error = error.cause || error
       end
       outcome, dropped = @lock.synchronize do
