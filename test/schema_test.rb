@@ -60,7 +60,7 @@ class ValidatorTest < Minitest::Test
 
   # A rule the validator can't evaluate would otherwise go silently unenforced.
   def test_supports_every_rule_on_the_schemas_the_sdk_validates
-    roots = [Pug::Proto::Sdk::Events::V1::Event, Pug::Proto::Sdk::Profiles::V1::IdentifyRequest,
+    roots = [Pug::Proto::Sdk::Events::V1::IncomingEvent, Pug::Proto::Sdk::Profiles::V1::IdentifyRequest,
              *Pug::WellKnown::CATALOG.values]
     assert_empty(roots.flat_map { |klass| V.unsupported_rules(klass.descriptor) })
   end

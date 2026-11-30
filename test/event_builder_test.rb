@@ -56,7 +56,19 @@ class EventBuilderTest < Minitest::Test
 
   def test_drops_an_event_failing_validation
     assert_nil build_with("my.custom", nil, session_id: "not-a-uuid")
-    assert_match(/failed Event-level validation: session_id: value must be a valid UUID/, logs.errors.last)
+    assert_match(/failed Event-level validation: event.session_id: value must be a valid UUID/, logs.errors.last)
+  end
+
+  # The server checks each event against IncomingEvent's rules on arrival and drops one that
+  # breaks them, so the SDK checks them too and logs why.
+  def test_drops_an_event_breaking_the_servers_arrival_rules
+    [["my.custom", "cookieless-abc", "reserved 'cookieless-' prefix"],
+     ["my.custom", "crawler-abc", "reserved 'crawler-' prefix"],
+     ["crawler_request", "user_1", "a crawler_request event needs client"]].each do |kind, distinct_id, reason|
+      event, = Pug::EventBuilder.new(Pug::Log.new(logs)).build(kind, UUID, distinct_id)
+      assert_nil event, kind
+      assert_match(/failed Event-level validation: event: .*#{reason}/, logs.errors.last)
+    end
   end
 
   def test_drops_a_kind_outside_the_charset
@@ -101,6 +113,12 @@ class EventBuilderTest < Minitest::Test
     assert_match(/"far" .* out of the timestamp range/, logs.warnings.last)
   end
 
+  def test_drops_a_duration_outside_its_range
+    event = build("my.custom", took: Google::Protobuf::Duration.new(seconds: -315_576_000_001), ok: 1)
+    assert_equal %w[ok], event.custom_properties.keys
+    assert_match(/"took" .*\(expected a Duration within ±10,000 years\)/, logs.warnings.last)
+  end
+
   def test_maps_ruby_values_by_type
     event = build("my.custom",
                   sym: :pro, whole: 10.0, decimal: BigDecimal("1.25"), rational: Rational(1, 4),
@@ -114,7 +132,8 @@ class EventBuilderTest < Minitest::Test
     assert_equal [:double_value, 0.25], custom(event, "rational")
     assert_equal [:string_value, "2026-10-10"], custom(event, "date")
     assert_equal :timestamp_value, custom(event, "datetime").first
-    assert_equal [:string_value, "90.5s"], custom(event, "duration")
+    assert_equal [:duration_value, Google::Protobuf::Duration.new(seconds: 90, nanos: 500_000_000)],
+                 custom(event, "duration")
     assert_equal 5, event.custom_properties["stamp"].timestamp_value.seconds
     assert_equal [:string_value, '[1,"a",null]'], custom(event, "list")
     assert_equal [:string_value, '{"a":{"b":true}}'], custom(event, "hash")
@@ -333,24 +352,41 @@ class WellKnownEventTest < Minitest::Test
   end
 
   [
-    [{ seconds: 0 }, "0s"],
-    [{ seconds: 0, nanos: 500_000_000 }, "0.5s"],
-    [{ seconds: 1, nanos: 5_000_000 }, "1.005s"],
-    [{ seconds: 90 }, "90s"],
-    [{ seconds: 90, nanos: 500_000_000 }, "90.5s"],
-    [{ seconds: 1, nanos: -500_000_000 }, "0.5s"],
-    [{ seconds: 1, nanos: 1_000_000_000 }, "2s"],
-    [{ "seconds" => 3 }, "3s"],
-    [Google::Protobuf::Duration.new(seconds: 2, nanos: 250_000_000), "2.25s"],
-    [90, "90s"],
-    [1.5, "1.5s"],
-    [0.1, "0.1s"],
-    [Rational(1, 3), "0.333333333s"]
-  ].each_with_index do |(position, wire), i|
-    define_method("test_sends_duration_#{i}_as_#{wire.tr(".", "_")}") do
+    [{ seconds: 0 }, 0, 0],
+    [{ seconds: 0, nanos: 500_000_000 }, 0, 500_000_000],
+    [{ seconds: 1, nanos: 5_000_000 }, 1, 5_000_000],
+    [{ seconds: 90 }, 90, 0],
+    [{ seconds: 1, nanos: -500_000_000 }, 0, 500_000_000],
+    [{ seconds: 1, nanos: 1_500_000_000 }, 2, 500_000_000],
+    [{ "seconds" => 3 }, 3, 0],
+    [Google::Protobuf::Duration.new(seconds: 2, nanos: 250_000_000), 2, 250_000_000],
+    [Google::Protobuf::Duration.new(seconds: 315_576_000_000, nanos: 999_999_999), 315_576_000_000, 999_999_999],
+    [90, 90, 0],
+    [1.5, 1, 500_000_000],
+    [0.1, 0, 100_000_000],
+    [Rational(1, 3), 0, 333_333_333]
+  ].each_with_index do |(position, seconds, nanos), i|
+    define_method("test_sends_duration_#{i}_as_#{seconds}s_#{nanos}ns") do
       event = build("video_play", video_id: "v1", position: position)
-      assert_equal [:string_value, wire], custom(event, "position")
+      assert_equal [:duration_value, Google::Protobuf::Duration.new(seconds:, nanos:)], custom(event, "position")
     end
+  end
+
+  def test_drops_the_event_when_a_duration_is_out_of_range
+    [315_576_000_001, 1e20, { seconds: -315_576_000_001 },
+     Google::Protobuf::Duration.new(seconds: (2**63) - 1, nanos: 999_999_999)].each do |position|
+      assert_nil build("video_play", video_id: "v1", position: position)
+      assert logs.errors.last.end_with?("\": position: expected a Duration within ±10,000 years"), logs.errors.last
+    end
+  end
+
+  # The event holds copies, so a caller reusing its Durations can't change a queued event.
+  def test_sends_copies_of_durations
+    position = Google::Protobuf::Duration.new(seconds: 90)
+    watched = Google::Protobuf::Duration.new(seconds: 12)
+    event = build("video_play", video_id: "v1", position: position, watched: watched)
+    position.seconds = watched.seconds = 1
+    assert_equal([90, 12], %w[position watched].map { |key| custom(event, key).last.seconds })
   end
 
   [
@@ -371,19 +407,15 @@ class WellKnownEventTest < Minitest::Test
   end
 
   def test_a_negative_duration_fails_validation
-    assert_nil build("video_play", video_id: "v1", position: -1)
-    assert_match(/position: value must be greater than or equal to 0s \[duration.gte\]/, logs.errors.last)
+    [-1, { seconds: 1, nanos: -1_500_000_000 }].each do |position|
+      assert_nil build("video_play", video_id: "v1", position: position)
+      assert_match(/position: value must be greater than or equal to 0s \[duration.gte\]/, logs.errors.last)
+    end
   end
 
   def test_does_not_warn_about_an_unset_duration
     refute_nil build("video_play", video_id: "v1")
     assert_empty logs.warnings
-  end
-
-  def test_formats_durations
-    assert_equal "0s", Pug::EventBuilder.format_duration(0, 0)
-    assert_equal "-1.5s", Pug::EventBuilder.format_duration(-1, -500_000_000)
-    assert_equal "0.000000001s", Pug::EventBuilder.format_duration(0, 1)
   end
 end
 

@@ -58,6 +58,34 @@ class ConnectTest < Minitest::Test
     assert_equal "DE", event.auto_properties["$country"].string_value
   end
 
+  def test_durations_go_out_as_durations
+    serve { ok(EventsV1::BatchCreateResponse.new(accepted: 2)) }
+    pug = client
+    pug.track("user_42", "video_play", video_id: "v1", position: 90.5)
+    pug.track("user_42", "my.custom", watched: Google::Protobuf::Duration.new(seconds: 12))
+    assert pug.close(timeout: 5)
+    played, custom = EventsV1::BatchCreateRequest.decode(@server.next_request.body).events
+    assert_equal Google::Protobuf::Duration.new(seconds: 90, nanos: 500_000_000),
+                 played.custom_properties["position"].duration_value
+    assert_equal Google::Protobuf::Duration.new(seconds: 12), custom.custom_properties["watched"].duration_value
+  end
+
+  def test_events_the_server_refused_go_to_on_error
+    serve do
+      ok(EventsV1::BatchCreateResponse.new(accepted: 1, dropped: 1, dropped_by_reason: { "invalid_event" => 1 },
+                                           invalid_events: [{ index: 1, violations: ["event.kind: refused"] }]))
+    end
+    failures = Queue.new
+    pug = client(on_error: ->(error, lost) { failures << [error, lost] })
+    pug.track("u", "kept.kind")
+    pug.track("u", "refused.kind")
+    assert pug.close(timeout: 5)
+    error, lost = failures.pop(timeout: 5)
+    assert_equal [:invalid_argument, ["refused.kind"]], [error.code, lost.events.map(&:kind)]
+    assert error.message.end_with?('"refused.kind": event.kind: refused'), error.message
+    assert_empty logs.warnings
+  end
+
   def test_keeps_an_endpoint_path_prefix
     serve { ok(EventsV1::BatchCreateResponse.new) }
     pug = client(path: "/pug/")

@@ -70,13 +70,14 @@ lists and map values. Messages are formatted like protovalidate's (`path: messag
 Timestamp rules aren't evaluated, since no schema uses them yet: `unsupported_rules` reports them.
 
 - Patterns are RE2; `^` and `$` are rewritten to `\A` and `\z`, since Ruby's anchor every line.
-- CEL has no Ruby interpreter. The handful of expressions the schemas use are implemented in
+- CEL has no Ruby interpreter. The expressions the schemas use are implemented in
   `Validator::CEL`, keyed by their exact text, so an expression changed upstream stops matching
-  rather than being enforced with stale semantics.
+  rather than being enforced with stale semantics. `isIp()` follows protovalidate-go's parser,
+  which the server runs, quirks included.
 - `Validator.unsupported_rules` lists every rule it can't evaluate. The tests require it to be
-  empty for `Event`, `IdentifyRequest` and every catalog event, so a proto sync that adopts a new
-  rule fails CI instead of going silently unenforced. Read requests aren't validated client-side,
-  as in sdk-node: the server does.
+  empty for `IncomingEvent` (and with it `Event`), `IdentifyRequest` and every catalog event, so a
+  proto sync that adopts a new rule fails CI instead of going silently unenforced. Read requests
+  aren't validated client-side, as in sdk-node: the server does.
 
 ## Connect
 
@@ -124,8 +125,8 @@ pushes the gem to RubyGems through trusted publishing.
 
 | File                    | Responsibility                                                                    |
 | ----------------------- | --------------------------------------------------------------------------------- |
-| `client.rb`             | `Pug::Client`: options, ingestion (`track`/`identify`), lifecycle; the `BatchCreate` sink and the identify sink, which falls back to one `Identify` per item when `BatchIdentify` answers `unimplemented`. `Pug::Undelivered`. |
-| `event_builder.rb`      | Builds and validates `Event` protos; maps Ruby values and typed schemas to `PropertyValue`; location. |
+| `client.rb`             | `Pug::Client`: options, ingestion (`track`/`identify`), lifecycle; the `BatchCreate` sink and the identify sink, which falls back to one `Identify` per item when `BatchIdentify` answers `unimplemented`. Both report the items the server refused as a `Batcher::RefusedError`. `Pug::Undelivered`. |
+| `event_builder.rb`      | Builds `Event` protos and validates them with `IncomingEvent`'s rules, as the server does on arrival; maps Ruby values and typed schemas to `PropertyValue`; location. |
 | `batcher.rb`            | Batching transport, one per queue (events, identifies): one sender thread, flush triggers, retry, dead-letter. |
 | `reads.rb`              | `Profiles`/`Activity`/`Insights` read facades and error normalization.            |
 | `rpc.rb`                | The procedure table (path, request and response class per RPC).                   |
@@ -155,6 +156,11 @@ The contract matches sdk-node. sdk-go's deliberate differences carry over:
 - **`max_queue_size` holds after a retry**, too: re-queued events that overflow it drop the oldest.
 - **Types over heuristics.** A `Float` is always a double and an `Integer` always an int; the
   whole-number-is-int rule exists in sdk-node only because JavaScript has one number type.
+  Likewise only a `Google::Protobuf::Duration` custom property is sent as a duration: sdk-node also
+  reads an object of nothing but `seconds` and `nanos` as one, where such a Hash is JSON text here.
+- **Refusals match by code.** The events or identifies the server refused reach `on_error` with a
+  `Pug::Error` whose code is `:invalid_argument`, the code a server before v0.0.55 refused their
+  whole batch with, where sdk-node passes a `RefusedError`.
 - **Queued `identify`.** `identify` returns at once, like `track`, and identifies are sent in
   batches with `BatchIdentify`; a server that answers `unimplemented` (one older than
   `BatchIdentify`) gets one `Identify` call per item for the rest of the client's life. One of

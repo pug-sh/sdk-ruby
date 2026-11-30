@@ -54,6 +54,7 @@ module Pug
     TUUID = /\A\h{32}\z/
     OCTET = /25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]/
     IPV4 = /\A#{OCTET}(?:\.#{OCTET}){3}\z/
+    CRAWLED_URL = %r{\Ahttps?://[^/?#]+}
     NANOS = 1_000_000_000
     BOUNDS = { lt: "less than", lte: "less than or equal to", gt: "greater than",
                gte: "greater than or equal to" }.freeze
@@ -77,7 +78,27 @@ module Pug
       "!this.contains('\\u0000')" =>
         ->(value) { !value.include?("\u0000") },
       "this == '' || this.isIp()" =>
-        ->(value) { value.empty? || ip?(value) }
+        ->(value) { value.empty? || ip?(value) },
+      "!this.cookieless || (this.distinct_id == '' && this.session_id == '')" =>
+        ->(event) { !event.cookieless || (event.distinct_id == "" && event.session_id == "") },
+      "!this.distinct_id.startsWith('cookieless-')" =>
+        ->(event) { !event.distinct_id.start_with?("cookieless-") },
+      "!this.distinct_id.startsWith('crawler-')" =>
+        ->(event) { !event.distinct_id.start_with?("crawler-") },
+      "!has(this.client) || this.kind == 'crawler_request'" =>
+        ->(event) { event.client.nil? || event.kind == "crawler_request" },
+      "this.kind != 'crawler_request' || (has(this.client) && '$url' in this.auto_properties && " \
+      "this.auto_properties['$url'].string_value.matches('^https?://[^/?#]+'))" =>
+        lambda do |event|
+          next true unless event.kind == "crawler_request"
+
+          url = event.auto_properties["$url"]
+          !event.client.nil? && !url.nil? && CRAWLED_URL.match?(url.string_value)
+        end,
+      "this.kind != 'crawler_request' || (this.distinct_id == '' && this.session_id == '' && !this.cookieless)" =>
+        lambda do |event|
+          event.kind != "crawler_request" || (event.distinct_id == "" && event.session_id == "" && !event.cookieless)
+        end
     }.freeze
 
     @plans = {}.freeze

@@ -43,9 +43,10 @@ module Pug
         @calls = Queue.new
       end
 
+      # The real client always returns a response, so a handler returning nil gets an empty one.
       def unary(name, request)
         @calls << [name, request]
-        @handler.call(name, request)
+        @handler.call(name, request) || RPC::PROCEDURES.fetch(name)[2].new
       end
 
       def recorded

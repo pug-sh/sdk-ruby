@@ -189,6 +189,25 @@ class BatcherTest < Minitest::Test
     assert_equal [[permanent, [2, 3]]], drain(@errors)
   end
 
+  # The server kept the rest of a chunk it refused items of, so nothing is retried, and the next
+  # chunk still goes out.
+  def test_dead_letters_only_the_refused_items
+    refusal = Pug::Error.new("refused", code: :invalid_argument)
+    calls = 0
+    b = batcher(max_size: 2, max_wait: 60, max_queue_size: 99) do |items|
+      calls += 1
+      @sent << items
+      raise Pug::Batcher::RefusedError.new([1]), cause: refusal if calls == 1
+    end
+    (1..4).each { |i| b.enqueue(i, 1) }
+    b.flush(timeout: 5)
+    b.flush(timeout: 5)
+    assert_equal [[1, 2], [3, 4]], drain(@sent)
+    assert_equal [[refusal, [2]]], drain(@errors)
+    assert_equal ["[Pug SDK] Permanent error, 1 event dropped (will NOT retry): Pug::Error: invalid_argument: refused"],
+                 logs.errors
+  end
+
   def test_accepts_string_keys_and_a_zero_max_wait
     b = batcher("max_size" => 7, "max_wait" => 0, "max_queue_size" => 9)
     assert_equal [7, 0, 9], [b.max_size, b.max_wait, b.max_queue_size]

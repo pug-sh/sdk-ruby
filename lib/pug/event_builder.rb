@@ -27,6 +27,9 @@ module Pug
     MAX_EVENT_BYTES = Batcher::MAX_BATCH_BYTES
 
     NANOS = 1_000_000_000
+    # google.protobuf.Duration's valid range, about ±10,000 years.
+    MAX_DURATION_NANOS = (315_576_000_000 * NANOS) + 999_999_999
+    DURATION_RANGE = "expected a Duration within ±10,000 years"
     # Past 2^53 a Float may already have been rounded, so it can't stand for an exact integer.
     MAX_SAFE_FLOAT = 2**53
 
@@ -64,6 +67,7 @@ module Pug
     LOCATION_FIELD_NAMES = (LOCATION_STRINGS.keys + LOCATION_COORDINATES.keys).join(", ")
 
     Event = Proto::Sdk::Events::V1::Event
+    IncomingEvent = Proto::Sdk::Events::V1::IncomingEvent
     Duration = ::Google::Protobuf::Duration
     Timestamp = ::Google::Protobuf::Timestamp
 
@@ -95,15 +99,6 @@ module Pug
     class NotRepresentable < StandardError; end
 
     Unsupported = Object.new.freeze
-
-    # options.proto's wire form for a Duration: "1.5s", never "1.500s". Summing first fixes nanos
-    # that are out of range or signed against the seconds.
-    def self.format_duration(seconds, nanos)
-      total = (seconds * NANOS) + nanos
-      whole, fraction = total.abs.divmod(NANOS)
-      fraction = format("%09d", fraction).sub(/0+\z/, "")
-      "#{"-" if total.negative?}#{whole}#{".#{fraction}" unless fraction.empty?}s"
-    end
 
     # JSON.generate writes an object it doesn't know, such as a Set, as its to_s. Here times become
     # ISO 8601 and other real numbers floats, as they would on their own, and anything else is
@@ -159,7 +154,9 @@ module Pug
       event = new_event(kind, session_id, distinct_id, auto, custom, timestamp)
       return if event.nil?
 
-      violations = Validator.validate(event)
+      # IncomingEvent is never sent: it adds the rules the server checks each event against on
+      # arrival, such as the reserved distinct_id prefixes, to Event's own.
+      violations = Validator.validate(IncomingEvent.new(event: event))
       unless violations.empty?
         @log.error("Event \"#{kind}\" (#{schema ? "well-known" : "custom"}) failed Event-level validation: " \
                    "#{Validator.format(violations)}")
@@ -327,33 +324,44 @@ module Pug
     # A Numeric is seconds, Ruby's unit for time spans (and what google-protobuf itself accepts
     # for a Duration field).
     def duration(name, value)
-      case value
-      when Duration then value
-      when Hash then duration_from_hash(name, value)
-      else
-        unless real_number?(value)
-          raise FieldError.new(name, "expected a Duration (seconds, { seconds:, nanos: } or " \
-                                     "Google::Protobuf::Duration), got #{type_name(value)}")
-        end
-        raise FieldError.new(name, "expected a finite number of seconds, got #{value}") unless value.finite?
+      total = case value
+              when Duration then duration_nanos(value)
+              when Hash then nanos_from_hash(name, value)
+              else
+                unless real_number?(value)
+                  raise FieldError.new(name, "expected a Duration (seconds, { seconds:, nanos: } or " \
+                                             "Google::Protobuf::Duration), got #{type_name(value)}")
+                end
+                raise FieldError.new(name, "expected a finite number of seconds, got #{value}") unless value.finite?
 
-        total = (Rational(value) * NANOS).round
-        seconds, nanos = total.abs.divmod(NANOS)
-        sign = total.negative? ? -1 : 1
-        Duration.new(seconds: sign * seconds, nanos: sign * nanos)
-      end
+                (Rational(value) * NANOS).round
+              end
+      normalized_duration(total) || raise(FieldError.new(name, DURATION_RANGE))
     end
 
-    def duration_from_hash(name, value)
+    def nanos_from_hash(name, value)
       parts = value.transform_keys(&:to_s)
       unless (parts.keys - %w[seconds nanos]).empty?
         raise FieldError.new(name, "expected a Duration ({ seconds:, nanos: }), got keys #{parts.keys.join(", ")}")
       end
 
-      Duration.new(
-        seconds: parts["seconds"].nil? ? 0 : integer("#{name}: seconds", :int64, parts["seconds"]),
-        nanos: parts["nanos"].nil? ? 0 : integer("#{name}: nanos", :int32, parts["nanos"])
-      )
+      seconds = parts["seconds"].nil? ? 0 : integer("#{name}: seconds", :int64, parts["seconds"])
+      nanos = parts["nanos"].nil? ? 0 : integer("#{name}: nanos", :int32, parts["nanos"])
+      (seconds * NANOS) + nanos
+    end
+
+    def duration_nanos(duration)
+      (duration.seconds * NANOS) + duration.nanos
+    end
+
+    # A new Duration with nanos under a second and of the seconds' sign, as the other SDKs send it,
+    # or nil outside Duration's range. Being new, it shares nothing with the caller's.
+    def normalized_duration(total_nanos)
+      return if total_nanos.abs > MAX_DURATION_NANOS
+
+      seconds, nanos = total_nanos.abs.divmod(NANOS)
+      sign = total_nanos.negative? ? -1 : 1
+      Duration.new(seconds: sign * seconds, nanos: sign * nanos)
     end
 
     def known_properties(schema, message)
@@ -377,7 +385,7 @@ module Pug
       when *INTEGER_RANGES.keys
         { int_value: value } if INTEGER_RANGES[:int64].cover?(value)
       when :message
-        string_value(self.class.format_duration(value.seconds, value.nanos)) if value.is_a?(Duration)
+        { duration_value: value } if value.is_a?(Duration)
       end
     end
 
@@ -411,7 +419,7 @@ module Pug
         { int_value: value }
       when Float then double_value(value)
       when Timestamp then { timestamp_value: value }
-      when Duration then string_value(self.class.format_duration(value.seconds, value.nanos))
+      when Duration then duration_value(value)
       when Hash, Array then json_value(value)
       else other_value(value)
       end
@@ -436,6 +444,13 @@ module Pug
       raise NotRepresentable, "non-finite number #{value}" unless value.finite?
 
       { double_value: value }
+    end
+
+    def duration_value(value)
+      duration = normalized_duration(duration_nanos(value))
+      raise NotRepresentable, DURATION_RANGE if duration.nil?
+
+      { duration_value: duration }
     end
 
     def json_value(value)
