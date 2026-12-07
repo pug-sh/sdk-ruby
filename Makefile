@@ -13,7 +13,7 @@
 # never touch BSR (proto/ + lib/pug/gen are committed). To bump: run `make proto-latest` for the
 # newest commit, set PROTO_COMMIT below, then `make sync-protos && make protos` and review the diff.
 PROTO_MODULE  := buf.build/pugsh/pug
-PROTO_COMMIT  := 4b577f9e36044955bed2bb8cf15ec0c3
+PROTO_COMMIT  := e5157e4cd5d14f2cab17959bbf29c899
 
 # The Ruby generator is built into protoc, so only this exact protoc reproduces lib/pug/gen.
 PROTOC_VERSION := 36.1
