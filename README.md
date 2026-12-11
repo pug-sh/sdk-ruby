@@ -7,7 +7,7 @@
 Open-source product analytics SDK for Ruby and Rails, from [Pug](https://pug.sh): server-side event
 tracking, profile identify, and reads of profiles, activity, and insights.
 
-It is instance-based and authenticates with a **private** project API key (`prv_…`). Ingestion
+It is instance-based and authenticates with a **private** project API key (`prv_...`). Ingestion
 never raises, so a tracking call can't take down your request path.
 
 ## Install
@@ -65,6 +65,10 @@ pug.close
   any other reason (`BatchCreateResponse.dropped_by_reason`) are logged at WARN.
 - **Reads are request/response and do raise** `Pug::Error`: they run in your control flow, so
   you own retry. They are not auto-retried.
+- **The client checks the server first.** Before its first send or read, it asks the server which
+  protocol versions it serves. Against a server that can't serve this release, events and
+  identifies wait in memory and reads raise `Pug::IncompatibleError`; see
+  [Server compatibility](#server-compatibility).
 - **Well-known events** have typed, validated properties; any other `kind` is accepted as a
   custom event with loose properties.
 - **Thread- and fork-safe.** One client can be shared by every thread. A client created before a
@@ -77,7 +81,7 @@ pug.close
 
 | Option     | Type          | Default                     | Description                                                                                                                                 |
 | ---------- | ------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `api_key`  | `String`      | none                        | **Required.** Private project key (`prv_…`).                                                                                                |
+| `api_key`  | `String`      | none                        | **Required.** Private project key (`prv_...`).                                                                                              |
 | `endpoint` | `String`      | hosted endpoint             | Pug server origin.                                                                                                                          |
 | `batch`    | `Hash`        | see below                   | Ingestion buffers, one each for events and identifies: `max_size` (100, capped at 1000), `max_wait` (5 seconds), `max_queue_size` (10,000). |
 | `on_error` | callable      | none                        | Dead-letter hook for queued events and identifies that couldn't be delivered, called with `(error, undelivered)`.                           |
@@ -91,7 +95,8 @@ Pug::Client.new(
   on_error: lambda do |error, undelivered|
     # dead-letter sink for undelivered.events and undelivered.identifies, one of them empty:
     # error is a Pug::QueueOverflowError, a Pug::ClosedError, a Pug::Error with a permanent
-    # Connect code (:invalid_argument for ones the server refused), the transient Pug::Error that
+    # Connect code (:invalid_argument for ones the server refused), a Pug::IncompatibleError for
+    # ones still held at close for a server that can't take them, the transient Pug::Error that
     # failed close's last attempt, or the exception a bug raised
   end,
 )
@@ -142,11 +147,11 @@ pug.track("user_42", "signup", { plan: "pro", location: "landing" }, location: {
 client's per-instance session; any other value is ignored with a warning), `location` (the
 visitor's location; see below).
 `identify` options, which work the same way with traits: `anonymous_id` (must start with `anon-`;
-triggers anon→identified merge), `device_id`. Traits must be JSON-serializable, with nested values
-mapped as for properties below; they travel as a protobuf `Struct`, whose numbers are doubles, so
-an integer past 2^53 is refused. A trait holding NaN or Infinity, at any depth, is skipped with a
-warning, and the rest of the identify still goes out. An identify over 900 KiB is dropped with an
-error: the server can't deliver one that large.
+triggers the anonymous-to-identified merge), `device_id`. Traits must be JSON-serializable, with
+nested values mapped as for properties below; they travel as a protobuf `Struct`, whose numbers are
+doubles, so an integer past 2^53 is refused. A trait holding NaN or Infinity, at any depth, is
+skipped with a warning, and the rest of the identify still goes out. An identify over 900 KiB is
+dropped with an error: the server can't deliver one that large.
 
 Custom properties map by Ruby type:
 
@@ -227,7 +232,7 @@ These run in your control flow:
 - `pug.insights`: `query`, `segment_users`, `filter_schema`, `property_values`.
 
 Requests are a Hash or the generated request message, and responses are the generated messages,
-under `Pug::Proto` (`Pug::Proto::Shared::Insights::V1::QueryResponse`, …); call `to_h` on one
+under `Pug::Proto` (`Pug::Proto::Shared::Insights::V1::QueryResponse`, ...); call `to_h` on one
 for plain Ruby data. Property names are the ones stored, so a property tracked as `order_total:`
 is filtered on, and comes back, as `orderTotal`.
 
@@ -241,7 +246,7 @@ Reads leave out traffic tagged as a bot at ingest unless you ask for it: pass
 `profiles.list` or of an `activity` read other than `filter_schema` and `property_values`, or set
 it on the `spec` of `insights.query`. The other requests have no such field.
 
-`Pug::Error#code` is the Connect code as a Symbol (`:not_found`, `:unavailable`, …), or `nil`
+`Pug::Error#code` is the Connect code as a Symbol (`:not_found`, `:unavailable`, ...), or `nil`
 when the failure didn't come from the RPC layer; `cause` is the underlying exception. The SDK
 doesn't follow redirects, so one is `:unimplemented`, like a wrong path: point `endpoint` at the
 final URL.
@@ -267,6 +272,21 @@ end
 `Pug::Client.new` raises without an API key, so the guard skips it during the `assets:precompile`
 step of Rails' generated Dockerfile, which boots the app with `SECRET_KEY_BASE_DUMMY=1` and no
 credentials. The client is safe to create before Puma or Unicorn fork their workers.
+
+## Server compatibility
+
+Before it sends or reads, the client asks the server which protocol versions it serves
+(`CheckCompatibility`, a call that carries no API key). Against a server that can't serve this
+release, most often one older than it, events and identifies wait in memory, up to
+`max_queue_size` each, until the server can take them, and reads raise `Pug::IncompatibleError`.
+That is a `Pug::Error` with code `:unimplemented`, and its message, like the line the client logs
+at ERROR while it holds events or identifies, says why and links to
+[compat.pugs.dev](https://compat.pugs.dev). Whatever is still held at `close` goes to `on_error`
+with that error.
+
+If you host pug yourself, upgrade the server before the SDK, and route
+`/public.protocol.v1.ProtocolService/` to it like the other API paths: a proxy that answers 404
+there makes a current server look older, and the client holds everything.
 
 ## Contributing
 
