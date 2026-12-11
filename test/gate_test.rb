@@ -389,6 +389,45 @@ class GateTest < Minitest::Test
     assert_equal 1, @check.calls
   end
 
+  # A failed first call isn't made again by later prefetches: the queues ask on their own once
+  # the backoff ends.
+  def test_does_not_prefetch_again_after_a_failure
+    pug = gate(unavailable)
+    pug.prefetch
+    landed(1)
+    @clock.advance(300)
+    pug.prefetch
+    sleep 0.05
+    assert_equal 1, @check.calls
+  end
+
+  # The first prefetch makes no call where a send wouldn't ask: during the backoff of a read's
+  # failed call, or once a read has an answer.
+  def test_prefetches_only_where_a_send_would_ask
+    { "during a read's failure backoff" => unavailable, "once a read has an answer" => serving }.each do |name, outcome|
+      pug = gate(outcome)
+      begin
+        pug.check(EVENTS)
+      rescue Pug::Error
+        nil
+      end
+      pug.prefetch
+      sleep 0.05
+      assert_equal 1, @check.calls, name
+    end
+  end
+
+  # Once it has run, prefetch takes no lock: every track and identify calls it.
+  def test_prefetch_takes_no_lock_once_it_has_run
+    pug = gate(serving)
+    pug.prefetch
+    landed(1)
+    pug.instance_variable_get(:@lock).synchronize do
+      prefetching = Thread.new { pug.prefetch }
+      assert prefetching.join(5), "a second prefetch waited for the gate's lock"
+    end
+  end
+
   def test_a_read_shares_its_timeout_with_its_rpc
     pug = gate(serving)
     assert_in_delta 5, pug.check(EVENTS), 0.5

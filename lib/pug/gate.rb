@@ -107,8 +107,11 @@ module Pug
       @pid = Process.pid
     end
 
-    # Makes the first call in the background, once, so the first send finds an answer.
+    # Makes the first call in the background, once, so the first send finds an answer. Once it
+    # has run, it reads its flag without the lock, so a track or identify takes only its queue's.
     def prefetch
+      return if @prefetched
+
       @lock.synchronize do
         after_fork
         next if @prefetched
