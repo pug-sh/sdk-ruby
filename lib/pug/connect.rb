@@ -53,8 +53,11 @@ module Pug
       @pool = Pool.new(@uri)
     end
 
-    def unary(procedure, request, response_class)
-      response = call(procedure, request.class.encode(request), UNARY_CONTENT_TYPE, @timeout) do |http, post|
+    # timeout, in seconds, overrides the client's. keyless leaves the API key off, for a public
+    # procedure.
+    def unary(procedure, request, response_class, timeout: nil, keyless: false)
+      body = request.class.encode(request)
+      response = call(procedure, body, UNARY_CONTENT_TYPE, timeout || @timeout, keyless:) do |http, post|
         http.request(post)
       end
       raise unary_error(response) unless response.code == "200"
@@ -93,13 +96,13 @@ module Pug
 
     private
 
-    def call(procedure, body, content_type, timeout)
+    def call(procedure, body, content_type, timeout, keyless: false)
       post = Net::HTTP::Post.new("#{@base_path}/#{procedure}")
       post["Content-Type"] = content_type
       post["Connect-Protocol-Version"] = "1"
       post["Connect-Timeout-Ms"] = (timeout * 1000).ceil.to_s
       post["User-Agent"] = USER_AGENT
-      post["X-Api-Key"] = @api_key
+      post["X-Api-Key"] = @api_key unless keyless
       post.body = body
       @pool.with(timeout) { |http| yield http, post }
     rescue Timeout::Error => e

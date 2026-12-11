@@ -5,9 +5,10 @@ require_relative "test_helper"
 
 class RequiredMinorsTest < Minitest::Test
   # The packages come from the procedures' service paths, which the next test pins to the
-  # descriptors, so no package name is typed twice.
+  # descriptors, so no package name is typed twice. CheckCompatibility is how the minors are
+  # checked, not a package they cover.
   def test_cover_the_packages_the_client_calls
-    called = Pug::RPC::PROCEDURES.each_key.map { |name| Pug::RPC.package(name) }.uniq.sort
+    called = (Pug::RPC::PROCEDURES.keys - [:check_compatibility]).map { |name| Pug::RPC.package(name) }.uniq.sort
     assert_equal called, Pug::Proto::REQUIRED_MINORS.keys.sort
     Pug::Proto::REQUIRED_MINORS.each do |package, minor|
       assert_kind_of Integer, minor, package

@@ -86,9 +86,8 @@ module Pug
 
     attr_reader :max_size, :max_wait, :max_queue_size
 
-    # gate, a Gate::QueueView, holds the batches the server can't take yet. Without one, every
-    # batch goes.
-    def initialize(sink, config, on_error, log, noun: EVENTS, gate: nil)
+    # gate, a Gate::QueueView, holds the batches the server can't take yet.
+    def initialize(sink, config, on_error, log, gate:, noun: EVENTS)
       @sink = sink
       @on_error = on_error
       @log = log
@@ -320,8 +319,6 @@ module Pug
     # keeps the buffer, with size triggers off as in a backoff, until the gate asks again: the
     # hold's re-check, or the end of the failure backoff. Closed, it reports the buffer.
     def cleared?(closed)
-      return true if @gate.nil?
-
       refusal, delay = closed ? [@gate.final(@close_deadline), nil] : @gate.ready
       return true if refusal.nil?
 
@@ -422,7 +419,7 @@ module Pug
     # until the gate asks again. Meanwhile the server has answered the items, so a close that runs
     # out of time reports them with that error.
     def recheck(chunk, undelivered, error)
-      return [nil, nil] unless @gate && error.is_a?(Error) && error.code == :unimplemented
+      return [nil, nil] unless error.is_a?(Error) && error.code == :unimplemented
 
       asking = @lock.synchronize { @answered = [undelivered, error] if @inflight.equal?(chunk) }
       asking ? @gate.recheck : [nil, nil]
