@@ -58,6 +58,11 @@ module Pug
       end
     end
 
+    # The proto package of a procedure's service, the unit CheckCompatibility versions.
+    def self.package(name)
+      PROCEDURES.fetch(name)[0].split("/").first.rpartition(".").first
+    end
+
     def initialize(connect)
       @connect = connect
     end
