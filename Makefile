@@ -15,6 +15,10 @@
 PROTO_MODULE  := buf.build/pugsh/pug
 PROTO_COMMIT  := e5157e4cd5d14f2cab17959bbf29c899
 
+# The first commit with public/protocol/v1. While PROTO_COMMIT predates it, sync-protos takes that
+# package from here; after that this pin goes unused, and the repin deletes it.
+PROTOCOL_COMMIT := 469145e8b75c4c4eab9c3632a609848c
+
 # The Ruby generator is built into protoc, so only this exact protoc reproduces lib/pug/gen.
 PROTOC_VERSION := 36.1
 
@@ -29,9 +33,12 @@ sync-protos:
 	  --path sdk \
 	  --path common/events/v1 \
 	  --path common/v1/property_value.proto \
+	  --path public/protocol/v1 \
 	  --path shared/activity/v1 \
 	  --path shared/insights/v1 \
 	  --path shared/profiles/v1
+	test -d proto/public/protocol/v1 || \
+	  buf export $(PROTO_MODULE):$(PROTOCOL_COMMIT) --output proto --exclude-imports --path public/protocol/v1
 	@echo "Synced SDK protos into proto/ at $(PROTO_COMMIT). Run 'make protos' to regenerate lib/pug/gen."
 
 # Regenerate the committed Ruby code from the vendored proto/ mirror. If the well-known-event

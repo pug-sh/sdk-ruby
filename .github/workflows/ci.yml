@@ -29,7 +29,7 @@ jobs:
       - uses: bufbuild/buf-action@v1.7.0
         with:
           setup_only: true
-          version: 1.73.0
+          version: 1.75.0
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       # lib/pug/gen is protoc's built-in Ruby output, so it only regenerates byte for byte with
