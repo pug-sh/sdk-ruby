@@ -7,17 +7,21 @@
 Open-source product analytics SDK for Ruby and Rails, from [Pug](https://pug.sh): server-side event
 tracking, profile identify, and reads of profiles, activity, and insights.
 
-It is instance-based and authenticates with a **private** project API key (`prv_…`). Ingestion
+It is instance-based and authenticates with a **private** project API key (`prv_...`). Ingestion
 never raises, so a tracking call can't take down your request path.
 
 ## Install
 
 ```ruby
 # Gemfile
-gem "pug-sh"
+gem "pug-sh", "~> 0.2.1"
 ```
 
 Requires Ruby 3.3 or newer.
+
+`~> 0.2.1` keeps you on the 0.2 minor. Until 1.0, a new minor can change the API or need a newer
+self-hosted server, so move to the next one on purpose, after reading its release notes. A bare
+`gem "pug-sh"` takes every new release, minors included, at the next `bundle update`.
 
 ## Quick start
 
@@ -77,7 +81,7 @@ pug.close
 
 | Option     | Type          | Default                     | Description                                                                                                                                 |
 | ---------- | ------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `api_key`  | `String`      | none                        | **Required.** Private project key (`prv_…`).                                                                                                |
+| `api_key`  | `String`      | none                        | **Required.** Private project key (`prv_...`).                                                                                              |
 | `endpoint` | `String`      | hosted endpoint             | Pug server origin.                                                                                                                          |
 | `batch`    | `Hash`        | see below                   | Ingestion buffers, one each for events and identifies: `max_size` (100, capped at 1000), `max_wait` (5 seconds), `max_queue_size` (10,000). |
 | `on_error` | callable      | none                        | Dead-letter hook for queued events and identifies that couldn't be delivered, called with `(error, undelivered)`.                           |
@@ -142,11 +146,11 @@ pug.track("user_42", "signup", { plan: "pro", location: "landing" }, location: {
 client's per-instance session; any other value is ignored with a warning), `location` (the
 visitor's location; see below).
 `identify` options, which work the same way with traits: `anonymous_id` (must start with `anon-`;
-triggers anon→identified merge), `device_id`. Traits must be JSON-serializable, with nested values
-mapped as for properties below; they travel as a protobuf `Struct`, whose numbers are doubles, so
-an integer past 2^53 is refused. A trait holding NaN or Infinity, at any depth, is skipped with a
-warning, and the rest of the identify still goes out. An identify over 900 KiB is dropped with an
-error: the server can't deliver one that large.
+triggers the anonymous-to-identified merge), `device_id`. Traits must be JSON-serializable, with
+nested values mapped as for properties below; they travel as a protobuf `Struct`, whose numbers
+are doubles, so an integer past 2^53 is refused. A trait holding NaN or Infinity, at any depth, is
+skipped with a warning, and the rest of the identify still goes out. An identify over 900 KiB is
+dropped with an error: the server can't deliver one that large.
 
 Custom properties map by Ruby type:
 
@@ -155,7 +159,7 @@ Custom properties map by Ruby type:
 | `String`, `Symbol`                               | string                                    |
 | `true`, `false`                                  | bool                                      |
 | `Integer`                                        | int (outside the int64 range: dropped)    |
-| `Float`, `BigDecimal`, `Rational`                | double (NaN and ±Infinity: dropped)       |
+| `Float`, `BigDecimal`, `Rational`                | double (NaN and +/-Infinity: dropped)     |
 | `Time`, `DateTime`, `Google::Protobuf::Timestamp`| timestamp                                 |
 | `Date`                                           | ISO 8601 date string, e.g. `"2026-10-10"` |
 | `Google::Protobuf::Duration`                     | duration (see below)                      |
@@ -191,7 +195,7 @@ pug.track("user_42", "video_play", video_id: "v1", position: 92.5) # a Duration 
 Duration fields take seconds as a number, `{ seconds:, nanos: }`, or a `Google::Protobuf::Duration`.
 The server stores a duration, from such a field or a `Google::Protobuf::Duration` custom
 property, as a number of seconds, so it can be summed and averaged. A value past Duration's
-±10,000 years drops the event with an error in a Duration field, and is skipped with a warning as
++/-10,000 years drops the event with an error in a Duration field, and is skipped with a warning as
 a custom property. A self-hosted server and events worker must be at v0.0.65 or later to accept a
 duration: an older server drops the event (before v0.0.55, its whole batch), and an older events
 worker sends the whole batch to its dead-letter queue.
@@ -227,7 +231,7 @@ These run in your control flow:
 - `pug.insights`: `query`, `segment_users`, `filter_schema`, `property_values`.
 
 Requests are a Hash or the generated request message, and responses are the generated messages,
-under `Pug::Proto` (`Pug::Proto::Shared::Insights::V1::QueryResponse`, …); call `to_h` on one
+under `Pug::Proto` (`Pug::Proto::Shared::Insights::V1::QueryResponse`, ...); call `to_h` on one
 for plain Ruby data. Property names are the ones stored, so a property tracked as `order_total:`
 is filtered on, and comes back, as `orderTotal`.
 
@@ -241,7 +245,7 @@ Reads leave out traffic tagged as a bot at ingest unless you ask for it: pass
 `profiles.list` or of an `activity` read other than `filter_schema` and `property_values`, or set
 it on the `spec` of `insights.query`. The other requests have no such field.
 
-`Pug::Error#code` is the Connect code as a Symbol (`:not_found`, `:unavailable`, …), or `nil`
+`Pug::Error#code` is the Connect code as a Symbol (`:not_found`, `:unavailable`, ...), or `nil`
 when the failure didn't come from the RPC layer; `cause` is the underlying exception. The SDK
 doesn't follow redirects, so one is `:unimplemented`, like a wrong path: point `endpoint` at the
 final URL.
