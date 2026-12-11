@@ -173,6 +173,27 @@ module Pug
       def rand = value
     end
 
+    # Short enough for a test to wait out, on real time.
+    SHORT = Pug::Gate::Intervals.new(first_backoff: 0.05, max_backoff: 0.4, recheck: 0.2, refresh: 3600)
+
+    # A CheckCompatibility answer serving every package the client calls at its minor, but for
+    # the minors given.
+    def compatible(minors = {})
+      v1 = Pug::Proto::Public::Protocol::V1
+      packages = Pug::Proto::REQUIRED_MINORS.merge(minors).map do |name, minor|
+        v1::Package.new(name: name, minor: minor, status: :PACKAGE_STATUS_SERVED)
+      end
+      v1::CheckCompatibilityResponse.new(packages: packages, server_version: "v0.0.81")
+    end
+
+    # A real gate whose calls go to a ScriptedCheck of the outcomes, kept in @check.
+    def scripted_gate(*outcomes, intervals: SHORT)
+      @check = ScriptedCheck.new(*outcomes)
+      Pug::Gate.new(call: @check.method(:call), sdk: "sdk-ruby", version: Pug::VERSION,
+                    required_minors: Pug::Proto::REQUIRED_MINORS, timeout: 5, log: Pug::Log.new(logs),
+                    intervals: intervals, random: FixedRandom.new(0.5))
+    end
+
     UUID = "0199d0c1-6a3e-7e8e-9f00-000000000000"
 
     def logs

@@ -86,16 +86,20 @@ module Pug
 
     attr_reader :max_size, :max_wait, :max_queue_size
 
-    def initialize(sink, config, on_error, log, noun: EVENTS)
+    # gate, a Gate::QueueView, holds the batches the server can't take yet. Without one, every
+    # batch goes.
+    def initialize(sink, config, on_error, log, noun: EVENTS, gate: nil)
       @sink = sink
       @on_error = on_error
       @log = log
       @noun = noun
+      @gate = gate
       @max_size, @max_wait, @max_queue_size = self.class.resolve(config, log).values_at(*DEFAULTS.keys)
       @retry_wait = [@max_wait, MIN_RETRY_WAIT].max
       @lock = Mutex.new
       @closed = false
       @closer = nil
+      @close_deadline = nil
       reset
     end
 
@@ -118,7 +122,8 @@ module Pug
       report_overflow(dropped)
     end
 
-    # A transient failure keeps items queued, so this doesn't guarantee an empty queue; close does.
+    # A transient failure or a hold keeps items queued, so this doesn't guarantee an empty queue;
+    # close does.
     def flush(timeout: nil)
       !request_flush.pop(timeout: timeout).nil?
     end
@@ -151,17 +156,19 @@ module Pug
     # may yet arrive.
     def close(timeout: nil)
       deadline = timeout && (monotonic + timeout)
-      finish_close(start_close, deadline)
+      finish_close(start_close(deadline), deadline)
     end
 
-    # Split from finish_close so the client can start both drains before waiting on either.
-    def start_close
+    # Split from finish_close so the client can start both drains before waiting on either. The
+    # last flush waits for the gate until deadline at most.
+    def start_close(deadline = nil)
       first = @lock.synchronize do
         after_fork
         next false if @closed
 
         @closed = true
         @closer = Thread.current
+        @close_deadline = deadline
         disarm
         true
       end
@@ -199,6 +206,7 @@ module Pug
     def reset
       @buffer = []
       @inflight = nil
+      @answered = nil
       @requests = []
       @wake = ConditionVariable.new
       @done = Queue.new
@@ -285,15 +293,18 @@ module Pug
       end
     end
 
-    # The in-flight chunk is tracked so a timed-out close can report it. Stops at the first
-    # transient failure, since the rest would likely fail the same way.
+    # Sends the buffer once the gate lets it go. The in-flight chunk is tracked so a timed-out
+    # close can report it. Stops at the first transient failure, since the rest would likely fail
+    # the same way.
     def send_buffer
-      pending = @lock.synchronize do
+      pending, closed = @lock.synchronize do
         disarm
         @backoff = false
         @sending = true
-        @buffer.size
+        [@buffer.size, @closed]
       end
+      return unless pending.positive? && cleared?(closed)
+
       while pending.positive?
         chunk = @lock.synchronize { take_chunk(pending) unless @stopping }
         break if chunk.nil?
@@ -303,6 +314,37 @@ module Pug
       end
     ensure
       @lock.synchronize { @sending = false }
+    end
+
+    # Whether the gate lets the buffer go: ready while open, final once closed. Open, a refusal
+    # keeps the buffer, with size triggers off as in a backoff, until the gate asks again: the
+    # hold's re-check, or the end of the failure backoff. Closed, it reports the buffer.
+    def cleared?(closed)
+      return true if @gate.nil?
+
+      refusal, delay = closed ? [@gate.final(@close_deadline), nil] : @gate.ready
+      return true if refusal.nil?
+
+      if closed
+        drop_unsent(refusal)
+      else
+        @lock.synchronize do
+          @backoff = true
+          disarm
+          arm(delay)
+        end
+      end
+      false
+    end
+
+    # Reports what a closed queue the gate refused still holds. A close that timed out while the
+    # gate was asked has already reported whatever it found.
+    def drop_unsent(refusal)
+      unsent = @lock.synchronize { @buffer.slice!(0..) }
+      return if unsent.empty?
+
+      @log.error("Client closed, #{@noun.count(unsent.size)} dropped without a send: #{Log.describe(refusal)}")
+      dead_letter(refusal, unsent.map(&:message))
     end
 
     # Called under the lock.
@@ -338,15 +380,19 @@ module Pug
         undelivered = chunk.values_at(*error.indexes)
         error = error.cause || error
       end
+      refusal, delay = recheck(chunk, undelivered, error)
       outcome, dropped = @lock.synchronize do
-        # close ran out of time during the send, and has reported the chunk itself.
+        # close ran out of time during the send, or while the gate was asked again, and has
+        # reported the chunk itself.
         next [:reported] unless @inflight.equal?(chunk)
 
-        @inflight = nil
+        @inflight = @answered = nil
         if error.nil? then [:sent]
+        elsif refusal && @closed then [:refused]
+        elsif refusal then [:held, requeue(undelivered, delay)]
         elsif self.class.permanent?(error) then [:permanent]
         elsif @closed then [:closed]
-        else [:retry, requeue(undelivered)]
+        else [:retry, requeue(undelivered, @retry_wait)]
         end
       end
       messages = undelivered.map(&:message)
@@ -358,6 +404,11 @@ module Pug
         @log.error("Client closed, #{@noun.count(messages.size)} dropped after transient error: " \
                    "#{Log.describe(error)}")
         dead_letter(error, messages)
+      when :refused
+        drop_answered(messages, refusal.is_a?(IncompatibleError) ? refusal : error)
+      when :held
+        @log.warn("Unimplemented error sending #{@noun.count(messages.size)}, will retry: #{Log.describe(error)}")
+        report_overflow(dropped)
       when :retry
         @log.warn("Transient error sending #{@noun.count(messages.size)}, will retry: #{Log.describe(error)}")
         report_overflow(dropped)
@@ -365,13 +416,31 @@ module Pug
       outcome
     end
 
+    # A send answered unimplemented contradicts the answer the gate let it go on, so the gate is
+    # asked again before anything is dropped: [nil, nil] when the package still runs, and the
+    # unimplemented stands; else the refusal, a fresh hold or the call's error, and the seconds
+    # until the gate asks again. Meanwhile the server has answered the items, so a close that runs
+    # out of time reports them with that error.
+    def recheck(chunk, undelivered, error)
+      return [nil, nil] unless @gate && error.is_a?(Error) && error.code == :unimplemented
+
+      asking = @lock.synchronize { @answered = [undelivered, error] if @inflight.equal?(chunk) }
+      asking ? @gate.recheck : [nil, nil]
+    end
+
+    def drop_answered(messages, error)
+      @log.error("Client closed, #{@noun.count(messages.size)} dropped after a send answered unimplemented: " \
+                 "#{Log.describe(error)}")
+      dead_letter(error, messages)
+    end
+
     # Called under the lock. The retry is timed from the failure: a timer an enqueue armed during
     # the send could already be due.
-    def requeue(items)
+    def requeue(items, delay)
       @buffer.unshift(*items)
       @backoff = true
       disarm
-      arm(@retry_wait)
+      arm(delay)
       trim
     end
 
@@ -390,12 +459,15 @@ module Pug
     end
 
     def report_undelivered
-      inflight, unsent = @lock.synchronize do
-        taken = [@inflight, @buffer.slice!(0..)]
-        @inflight = nil
+      inflight, answered, unsent = @lock.synchronize do
+        taken = [@inflight, @answered, @buffer.slice!(0..)]
+        @inflight = @answered = nil
         taken
       end
-      if inflight
+      if answered
+        items, error = answered
+        drop_answered(items.map(&:message), error)
+      elsif inflight
         sending = "#{@noun.count(inflight.size)} still being sent"
         @log.error("Close timed out with #{sending}, which may yet arrive")
         dead_letter(ClosedError.new("close timed out with #{sending}"), inflight.map(&:message))
