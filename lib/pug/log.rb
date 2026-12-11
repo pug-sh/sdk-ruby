@@ -14,6 +14,11 @@ module Pug
       @logger = logger || ::Logger.new($stderr, level: ::Logger::WARN)
     end
 
+    # A logger needs only warn and error, so one without info doesn't get the line.
+    def info(message)
+      write(:info, message) if @logger.respond_to?(:info)
+    end
+
     def warn(message)
       write(:warn, message)
     end

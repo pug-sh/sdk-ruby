@@ -16,12 +16,20 @@ module Pug
         @lock = Mutex.new
       end
 
+      def info(message)
+        @lock.synchronize { @entries << [:info, message] }
+      end
+
       def warn(message)
         @lock.synchronize { @entries << [:warn, message] }
       end
 
       def error(message)
         @lock.synchronize { @entries << [:error, message] }
+      end
+
+      def infos
+        @lock.synchronize { @entries.filter_map { |level, message| message if level == :info } }
       end
 
       def warnings
@@ -127,6 +135,42 @@ module Pug
           socket.write("Content-Length: #{body.bytesize}\r\n\r\n#{body}")
         end
       end
+    end
+
+    # Stands in for the CheckCompatibility call. Each call takes the next outcome, and the last
+    # one repeats: a response, an exception to raise, or a Proc to run on the gate's thread, to
+    # block or to answer late. The thread each call ran on can be joined, which waits for the
+    # gate to have taken in its result.
+    class ScriptedCheck
+      def initialize(*outcomes)
+        @outcomes = outcomes
+        @requests = []
+        @threads = []
+        @lock = Mutex.new
+      end
+
+      def call(request)
+        outcome = @lock.synchronize do
+          @requests << request
+          @threads << Thread.current
+          @outcomes.size > 1 ? @outcomes.shift : @outcomes.first
+        end
+        outcome = outcome.call if outcome.is_a?(Proc)
+        raise outcome if outcome.is_a?(Exception)
+
+        outcome
+      end
+
+      def requests = @lock.synchronize { @requests.dup }
+
+      def calls = @lock.synchronize { @requests.size }
+
+      def last_thread = @lock.synchronize { @threads.last }
+    end
+
+    # rand at a fixed point, so a jittered delay is exact: 0.5 leaves it as is.
+    FixedRandom = Struct.new(:value) do
+      def rand = value
     end
 
     UUID = "0199d0c1-6a3e-7e8e-9f00-000000000000"

@@ -7,6 +7,7 @@ require_relative "batcher"
 require_relative "connect"
 require_relative "errors"
 require_relative "event_builder"
+require_relative "gate"
 require_relative "log"
 require_relative "reads"
 require_relative "rpc"
@@ -45,7 +46,7 @@ module Pug
         raise ArgumentError, "[Pug SDK] api_key must be printable ASCII without spaces (check for a trailing newline)"
       end
       unless api_key.start_with?("prv_")
-        raise ArgumentError, "[Pug SDK] api_key must be a private key (prv_…) for the server SDK"
+        raise ArgumentError, "[Pug SDK] api_key must be a private key (prv_...) for the server SDK"
       end
       raise ArgumentError, "[Pug SDK] on_error must be callable" unless on_error.nil? || on_error.respond_to?(:call)
       unless on_error.nil? || takes_two?(on_error)

@@ -1,3 +1,5 @@
 /^test_/
 setup
 teardown
+method_missing
+respond_to_missing?
