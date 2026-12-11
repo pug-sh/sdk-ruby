@@ -21,7 +21,7 @@ the same allowlist as sdk-node and sdk-go and normally the same commit. See the 
 
 | Command             | What it does                                                                                                                             |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `make sync-protos`  | `buf export buf.build/pugsh/pug:$(PROTO_COMMIT)` (read-only) into the `proto/` mirror, allowlisted to the SDK packages (incl. the server-only `shared/**` and `public/protocol/v1`). While `PROTO_COMMIT` predates `public/protocol/v1`, the export leaves it out and the package comes from `PROTOCOL_COMMIT`, the first commit that has it. Needs BSR network. |
+| `make sync-protos`  | `buf export buf.build/pugsh/pug:$(PROTO_COMMIT)` (read-only) into the `proto/` mirror, allowlisted to the SDK packages (incl. the server-only `shared/**` and `public/protocol/v1`). Needs BSR network. |
 | `make protos`       | `buf generate` into `lib/pug/gen/`, then rewrites its requires and fills in the protocol minors (both below). Offline.                   |
 | `make proto-latest` | Print the newest commit on the module's `main` branch (to bump `PROTO_COMMIT`).                                                          |
 

@@ -13,11 +13,7 @@
 # never touch BSR (proto/ + lib/pug/gen are committed). To bump: run `make proto-latest` for the
 # newest commit, set PROTO_COMMIT below, then `make sync-protos && make protos` and review the diff.
 PROTO_MODULE  := buf.build/pugsh/pug
-PROTO_COMMIT  := e5157e4cd5d14f2cab17959bbf29c899
-
-# The first commit with public/protocol/v1. While PROTO_COMMIT predates it, sync-protos takes that
-# package from here; after that this pin goes unused, and the repin deletes it.
-PROTOCOL_COMMIT := 469145e8b75c4c4eab9c3632a609848c
+PROTO_COMMIT  := 469145e8b75c4c4eab9c3632a609848c
 
 # The Ruby generator is built into protoc, so only this exact protoc reproduces lib/pug/gen.
 PROTOC_VERSION := 36.1
@@ -37,8 +33,6 @@ sync-protos:
 	  --path shared/activity/v1 \
 	  --path shared/insights/v1 \
 	  --path shared/profiles/v1
-	test -d proto/public/protocol/v1 || \
-	  buf export $(PROTO_MODULE):$(PROTOCOL_COMMIT) --output proto --exclude-imports --path public/protocol/v1
 	@echo "Synced SDK protos into proto/ at $(PROTO_COMMIT). Run 'make protos' to regenerate lib/pug/gen."
 
 # The version table CheckCompatibility answers from, as vendored.
