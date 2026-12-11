@@ -243,7 +243,8 @@ class ConnectTest < Minitest::Test
     serve { [statuses.shift, { "Content-Type" => "text/plain" }, "nope"] }
     pug = client
     table.each do |status, code|
-      assert_equal code, assert_raises(Pug::Error) { pug.activity.filter_schema }.code, "HTTP #{status}"
+      error = assert_raises(Pug::Error) { pug.activity.filter_schema }
+      assert_equal [Pug::Error, code], [error.class, error.code], "HTTP #{status}"
     end
   end
 

@@ -308,7 +308,9 @@ module Pug
     end
 
     # An answer, or the failure to back off from. Unimplemented, which is how a 404 arrives, is an
-    # answer: the server predates CheckCompatibility. An answer that lists no package is a failure.
+    # answer: the server predates CheckCompatibility. A redirect is unimplemented too, but says the
+    # endpoint is misconfigured, so it fails like any other error, as does an answer that lists no
+    # package.
     def classify(result)
       case result
       when PROTOCOL::CheckCompatibilityResponse
@@ -320,9 +322,9 @@ module Pug
         result.packages.each { |entry| packages[entry.name] ||= entry }
         [Answer.new(no_check: false, packages: packages.freeze), nil]
       when Error
-        return [Answer.new(no_check: true, packages: {}.freeze), nil] if result.code == :unimplemented
+        return [nil, result] if result.code != :unimplemented || result.is_a?(Redirect)
 
-        [nil, result]
+        [Answer.new(no_check: true, packages: {}.freeze), nil]
       when Exception then [nil, Error.new("CheckCompatibility raised #{Log.describe(result)}", code: :internal)]
       else [nil, Error.new("CheckCompatibility gave no answer", code: :internal)]
       end

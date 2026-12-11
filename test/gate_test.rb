@@ -6,6 +6,7 @@ class GateTest < Minitest::Test
   include Pug::TestSupport
 
   V1 = Pug::Proto::Public::Protocol::V1
+  CHECK = "public.protocol.v1.ProtocolService/CheckCompatibility"
   EVENTS = "sdk.events.v1"
   MINORS = { EVENTS => 4, "sdk.profiles.v1" => 1, "shared.activity.v1" => 1, "shared.insights.v1" => 1,
              "shared.profiles.v1" => 1 }.freeze
@@ -36,6 +37,11 @@ class GateTest < Minitest::Test
     @clock = Clock.new
     # Deprecations are warned once per process, so each test starts with none warned.
     Pug::Gate.instance_variable_get(:@warned).clear
+    @closers = []
+  end
+
+  def teardown
+    @closers.each(&:close)
   end
 
   def test_decides_each_status
@@ -153,11 +159,36 @@ class GateTest < Minitest::Test
       "resource_exhausted" => [Pug::Error.new("too big", code: :resource_exhausted), :resource_exhausted],
       "an error without a code" => [Pug::Error.new("no code"), nil],
       "an answer without packages" => [answer, :internal],
-      "a raising call" => [RuntimeError.new("boom"), :internal]
+      "a raising call" => [RuntimeError.new("boom"), :internal],
+      "a redirect" => [answered([301, { "Location" => "https://pug.example.com/" }, ""]), :unimplemented]
     }.each do |name, (outcome, code)|
       error = assert_raises(Pug::Error, name) { gate(outcome).check(EVENTS) }
       refute_kind_of Pug::IncompatibleError, error, name
       assert_equal [code], [error.code], name
+    end
+  end
+
+  # A redirect means the endpoint is misconfigured, not that the server is older than the check:
+  # it is a failure, retried on the backoff, and the warning says where it pointed. A gateway may
+  # put a JSON body on its redirect, which then names the error, and it is still a redirect.
+  def test_counts_a_redirect_as_a_failure
+    {
+      [301, { "Location" => "https://pug.example.com/" }, ""] => "HTTP 301: redirected to https://pug.example.com/",
+      [302, { "Content-Type" => "application/json", "Location" => "https://pug.example.com/" },
+       '{"message":"Moved"}'] => "Moved"
+    }.each do |response, detail|
+      logs.clear
+      view = events_queue(gate(answered(response)))
+      [5, 10].each do |backoff|
+        refusal, wait = view.ready
+        assert_instance_of Pug::Error, refusal, detail
+        assert_equal "unimplemented: #{detail}", refusal.message
+        assert_in_delta backoff, wait, 0.001, detail
+        @clock.advance(wait)
+      end
+      assert_equal ["[Pug SDK] CheckCompatibility failed, will retry: Pug::Error: unimplemented: #{detail}"] * 2,
+                   logs.warnings
+      assert_empty logs.errors, "a redirect was logged as a hold"
     end
   end
 
@@ -519,6 +550,15 @@ class GateTest < Minitest::Test
   def serving = answer(*MINORS.map { |name, minor| package(name, minor) })
 
   def unavailable = Pug::Error.new("HTTP 503", code: :unavailable)
+
+  # An outcome that calls CheckCompatibility through Connect, on a server answering every request
+  # with response.
+  def answered(response)
+    server = FakeServer.new { response }
+    connect = Pug::Connect.new(server.url, "prv_test", timeout: 5)
+    @closers << connect << server
+    -> { connect.unary(CHECK, V1::CheckCompatibilityRequest.new, V1::CheckCompatibilityResponse) }
+  end
 
   # Waits for call number calls to start, then for its thread, which has landed the result once it ends.
   def landed(calls)
