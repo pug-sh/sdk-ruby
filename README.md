@@ -14,10 +14,14 @@ never raises, so a tracking call can't take down your request path.
 
 ```ruby
 # Gemfile
-gem "pug-sh"
+gem "pug-sh", "~> 0.2.1"
 ```
 
 Requires Ruby 3.3 or newer.
+
+`~> 0.2.1` keeps you on the 0.2 minor. Until 1.0, a new minor can change the API or need a newer
+self-hosted server, so move to the next one on purpose, after reading its release notes. A bare
+`gem "pug-sh"` takes every new release, minors included, at the next `bundle update`.
 
 ## Quick start
 
@@ -148,8 +152,8 @@ client's per-instance session; any other value is ignored with a warning), `loca
 visitor's location; see below).
 `identify` options, which work the same way with traits: `anonymous_id` (must start with `anon-`;
 triggers the anonymous-to-identified merge), `device_id`. Traits must be JSON-serializable, with
-nested values mapped as for properties below; they travel as a protobuf `Struct`, whose numbers are
-doubles, so an integer past 2^53 is refused. A trait holding NaN or Infinity, at any depth, is
+nested values mapped as for properties below; they travel as a protobuf `Struct`, whose numbers
+are doubles, so an integer past 2^53 is refused. A trait holding NaN or Infinity, at any depth, is
 skipped with a warning, and the rest of the identify still goes out. An identify over 900 KiB is
 dropped with an error: the server can't deliver one that large.
 
@@ -160,7 +164,7 @@ Custom properties map by Ruby type:
 | `String`, `Symbol`                               | string                                    |
 | `true`, `false`                                  | bool                                      |
 | `Integer`                                        | int (outside the int64 range: dropped)    |
-| `Float`, `BigDecimal`, `Rational`                | double (NaN and ±Infinity: dropped)       |
+| `Float`, `BigDecimal`, `Rational`                | double (NaN and +/-Infinity: dropped)     |
 | `Time`, `DateTime`, `Google::Protobuf::Timestamp`| timestamp                                 |
 | `Date`                                           | ISO 8601 date string, e.g. `"2026-10-10"` |
 | `Google::Protobuf::Duration`                     | duration (see below)                      |
@@ -196,7 +200,7 @@ pug.track("user_42", "video_play", video_id: "v1", position: 92.5) # a Duration 
 Duration fields take seconds as a number, `{ seconds:, nanos: }`, or a `Google::Protobuf::Duration`.
 The server stores a duration, from such a field or a `Google::Protobuf::Duration` custom
 property, as a number of seconds, so it can be summed and averaged. A value past Duration's
-±10,000 years drops the event with an error in a Duration field, and is skipped with a warning as
++/-10,000 years drops the event with an error in a Duration field, and is skipped with a warning as
 a custom property. A self-hosted server and events worker must be at v0.0.65 or later to accept a
 duration: an older server drops the event (before v0.0.55, its whole batch), and an older events
 worker sends the whole batch to its dead-letter queue.
