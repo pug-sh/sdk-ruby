@@ -1,6 +1,7 @@
 # Generates Ruby protobuf code for the SDK wire protos (services + PropertyValue), the
-# well-known-event *Properties schemas, and the server-only shared/** services this SDK reads
-# from. Output is committed to lib/pug/gen.
+# well-known-event *Properties schemas, the server-only shared/** services this SDK reads from,
+# and the CheckCompatibility service it asks before sending or reading. Output is committed to
+# lib/pug/gen.
 #
 # buf/validate IS generated: no Ruby protovalidate exists, so the SDK decodes the rules from
 # the descriptors' options itself (lib/pug/validator.rb) and needs the FieldRules classes.
@@ -23,6 +24,9 @@ managed:
       path: common/v1
       value: Pug::Proto::Common::V1
     - file_option: ruby_package
+      path: public/protocol/v1
+      value: Pug::Proto::Public::Protocol::V1
+    - file_option: ruby_package
       path: sdk/devices/v1
       value: Pug::Proto::Sdk::Devices::V1
     - file_option: ruby_package
@@ -43,3 +47,21 @@ managed:
 plugins:
   - protoc_builtin: ruby
     out: lib/pug/gen
+inputs:
+  - directory: proto
+    exclude_paths:
+      - proto/public
+  # The protocol package is generated without its version table: table.proto, and the
+  # FileOptions extension it sets (public.protocol.v1.packages, field 52001), stay out of
+  # lib/pug/gen. Generated, the extension would join the process-wide descriptor pool, which
+  # refuses a second extension with the same number on the same message, so an app with its own
+  # field 52001 on FileOptions couldn't load the gem. The SDK's minors are generated from the
+  # table instead, by scripts/gen_protocol.rb. Filtering a type out of an Edition 2024 file takes
+  # buf 1.75.0 or later.
+  - directory: proto
+    paths:
+      - proto/public/protocol/v1
+    exclude_paths:
+      - proto/public/protocol/v1/table.proto
+    exclude_types:
+      - public.protocol.v1.packages

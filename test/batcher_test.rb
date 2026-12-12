@@ -14,7 +14,8 @@ class BatcherTest < Minitest::Test
 
   def batcher(config = { max_size: 3, max_wait: 60, max_queue_size: 5 }, &sink)
     sink ||= ->(events) { @sent << events }
-    @batcher = Pug::Batcher.new(sink, config, ->(error, events) { @errors << [error, events] }, Pug::Log.new(logs))
+    @batcher = Pug::Batcher.new(sink, config, ->(error, events) { @errors << [error, events] }, Pug::Log.new(logs),
+                                gate: serving_view)
   end
 
   def teardown
@@ -158,7 +159,8 @@ class BatcherTest < Minitest::Test
 
   def test_names_what_it_carries_in_its_logs
     b = @batcher = Pug::Batcher.new(->(_) { raise Pug::Error.new("bad", code: :invalid_argument) }, nil, nil,
-                                    Pug::Log.new(logs), noun: Pug::Batcher::IDENTIFIES)
+                                    Pug::Log.new(logs),
+                                    noun: Pug::Batcher::IDENTIFIES, gate: serving_view(Pug::Batcher::IDENTIFIES))
     2.times { |i| b.enqueue(i, 1) }
     b.flush(timeout: 5)
     assert_match(/Permanent error, 2 identifies dropped/, logs.errors.last)
@@ -396,7 +398,8 @@ class BatcherTest < Minitest::Test
   end
 
   def test_close_logs_what_it_drops_without_an_on_error
-    b = @batcher = Pug::Batcher.new(->(_) { raise TRANSIENT }, { max_size: 2 }, nil, Pug::Log.new(logs))
+    b = @batcher = Pug::Batcher.new(->(_) { raise TRANSIENT }, { max_size: 2 }, nil, Pug::Log.new(logs),
+                                    gate: serving_view)
     3.times { |i| b.enqueue(i, 1) }
     b.close(timeout: 5)
     assert_includes logs.errors, "[Pug SDK] Client closed with 1 undelivered event, dropped"
@@ -435,7 +438,7 @@ class BatcherTest < Minitest::Test
                                 lambda { |_, _|
                                   results << @batcher.flush(timeout: 5)
                                   results << @batcher.close(timeout: 5)
-                                }, Pug::Log.new(logs))
+                                }, Pug::Log.new(logs), gate: serving_view)
     @batcher.enqueue(1, 1)
     @batcher.flush(timeout: 5)
     assert_equal [false, false], [results.pop(timeout: 5), results.pop(timeout: 5)]
@@ -447,7 +450,7 @@ class BatcherTest < Minitest::Test
     results = Queue.new
     @batcher = Pug::Batcher.new(->(_) { raise TRANSIENT }, { max_size: 99, max_wait: 60, max_queue_size: 99 },
                                 ->(_, _) { results << [Thread.current, @batcher.close(timeout: 5)] },
-                                Pug::Log.new(logs))
+                                Pug::Log.new(logs), gate: serving_view)
     @batcher.enqueue(1, Pug::Batcher::MAX_BATCH_BYTES)
     @batcher.enqueue(2, 1)
     closer = Thread.new { @batcher.close }
@@ -461,7 +464,8 @@ class BatcherTest < Minitest::Test
   def test_contains_a_raising_on_error
     [RuntimeError, NotImplementedError].each do |error_class|
       b = Pug::Batcher.new(->(_) {}, { max_size: 99, max_wait: 60, max_queue_size: 1 },
-                           ->(*) { raise error_class, "callback boom" }, Pug::Log.new(logs))
+                           ->(*) { raise error_class, "callback boom" }, Pug::Log.new(logs),
+                           gate: serving_view)
       b.enqueue(1, 1)
       b.enqueue(2, 1)
       assert_match(/on_error callback raised; 1 event may be lost: #{error_class}/, logs.errors.last)
@@ -475,7 +479,8 @@ class BatcherTest < Minitest::Test
       raise "boom" if events == [1]
 
       @sent << events
-    }, { max_size: 1, max_wait: 60, max_queue_size: 99 }, ->(*) { raise crash }, Pug::Log.new(logs))
+    }, { max_size: 1, max_wait: 60, max_queue_size: 99 }, ->(*) { raise crash }, Pug::Log.new(logs),
+                                gate: serving_view)
     @batcher.enqueue(1, 1)
     wait_until { logs.errors.any?(/Event sender stopped unexpectedly/) }
     @batcher.enqueue(2, 1)

@@ -624,12 +624,12 @@ class ClientTest < Minitest::Test
     start_close = identify_queue.method(:start_close)
     paused = Queue.new
     resume = Queue.new
-    identify_queue.define_singleton_method(:start_close) do
+    identify_queue.define_singleton_method(:start_close) do |*args|
       if Thread.current.name == "first"
         paused << true
         resume.pop
       end
-      start_close.call
+      start_close.call(*args)
     end
     first = Thread.new do
       Thread.current.name = "first"
@@ -687,28 +687,44 @@ class ReadsTest < Minitest::Test
     end
   end
 
+  # A gate on a server serving every package, as a read finds on a current one.
+  def gate = @gate ||= scripted_gate(compatible)
+
   def test_reads_pass_through_to_the_rpc
     rpc = FakeRPC.new do |name, _|
       name == :profiles_get ? ProfilesV1::GetResponse.new(profile: { id: "p1" }) : :response
     end
-    assert_equal "p1", Pug::Profiles.new(rpc).get("p1", include_bots: true).id
-    assert_equal :response, Pug::Activity.new(rpc).profile_sessions(distinct_id: "p1", include_bots: true)
-    assert_equal :response, Pug::Insights.new(rpc).filter_schema
+    assert_equal "p1", Pug::Profiles.new(rpc, gate).get("p1", include_bots: true).id
+    assert_equal :response, Pug::Activity.new(rpc, gate).profile_sessions(distinct_id: "p1", include_bots: true)
+    assert_equal :response, Pug::Insights.new(rpc, gate).filter_schema
     calls = rpc.recorded
     assert_equal [:profiles_get, { id: "p1", include_bots: true }], calls[0]
     assert_equal [:activity_profile_sessions, { distinct_id: "p1", include_bots: true }], calls[1]
     assert_equal [:insights_filter_schema, nil], calls[2]
   end
 
+  # The gate takes its time out of the read's timeout, the client's by default, and the call gets the rest.
+  def test_a_read_gets_what_is_left_of_its_timeout
+    slow = scripted_gate(lambda {
+      sleep 0.3
+      compatible
+    })
+    rpc = FakeRPC.new
+    Pug::Insights.new(rpc, slow).filter_schema
+    left = rpc.timeouts.first
+    assert_operator left, :<=, 4.71
+    assert_operator left, :>, 3
+  end
+
   def test_get_leaves_include_bots_unset_by_default
     rpc = FakeRPC.new { ProfilesV1::GetByExternalIdResponse.new }
-    assert_nil Pug::Profiles.new(rpc).get_by_external_id("user_42")
+    assert_nil Pug::Profiles.new(rpc, gate).get_by_external_id("user_42")
     assert_equal [:profiles_get_by_external_id, { external_id: "user_42" }], rpc.recorded.first
   end
 
   def test_reads_normalize_errors
     rpc = FakeRPC.new { raise TypeError, "bad request" }
-    error = assert_raises(Pug::Error) { Pug::Insights.new(rpc).query({}) }
+    error = assert_raises(Pug::Error) { Pug::Insights.new(rpc, gate).query({}) }
     assert_equal "bad request", error.message
     assert_kind_of TypeError, error.cause
   end
@@ -724,31 +740,34 @@ class ReadsTest < Minitest::Test
   def test_list_iterates_every_page
     pages = [ProfilesV1::ListResponse.new(profiles: [{ id: "a" }, { id: "b" }]),
              ProfilesV1::ListResponse.new(profiles: [{ id: "c" }])]
-    profiles = Pug::Profiles.new(StreamingRPC.new(pages: pages))
+    profiles = Pug::Profiles.new(StreamingRPC.new(pages: pages), gate)
     assert_equal %w[a b c], profiles.list.map(&:id)
     assert_equal %w[a], profiles.list.first(1).map(&:id)
   end
 
   def test_list_surfaces_stream_errors_as_pug_errors
     error = Pug::Error.new("denied", code: :permission_denied)
-    raised = assert_raises(Pug::Error) { Pug::Profiles.new(StreamingRPC.new(error: error)).list.to_a }
+    raised = assert_raises(Pug::Error) { Pug::Profiles.new(StreamingRPC.new(error: error), gate).list.to_a }
     assert_equal :permission_denied, raised.code
-    raised = assert_raises(Pug::Error) { Pug::Profiles.new(StreamingRPC.new(error: RuntimeError.new("bug"))).list.next }
+    raised = assert_raises(Pug::Error) { Pug::Profiles.new(StreamingRPC.new(error: RuntimeError.new("bug")), gate).list.next }
     assert_nil raised.code
   end
 
   def test_list_takes_a_braceless_request_and_a_timeout
     rpc = StreamingRPC.new
-    profiles = Pug::Profiles.new(rpc)
+    profiles = Pug::Profiles.new(rpc, gate)
     profiles.list(include_bots: true).to_a
     profiles.list({ include_bots: true }, timeout: 60).to_a
     profiles.list(timeout: 0.5) { nil }
-    assert_equal [[:profiles_list, { include_bots: true }, nil], [:profiles_list, { include_bots: true }, 60],
-                  [:profiles_list, {}, 0.5]], rpc.recorded
+    calls = rpc.recorded
+    assert_equal([[:profiles_list, { include_bots: true }], [:profiles_list, { include_bots: true }],
+                  [:profiles_list, {}]], calls.map { |name, request, _| [name, request] })
+    # A stream gets what is left of its timeout, the client's by default, once the gate lets it run.
+    [5, 60, 0.5].zip(calls.map(&:last)) { |timeout, left| assert_in_delta timeout, left, 0.1 }
   end
 
   def test_list_refuses_a_bad_timeout_or_a_request_given_twice
-    profiles = Pug::Profiles.new(StreamingRPC.new)
+    profiles = Pug::Profiles.new(StreamingRPC.new, gate)
     assert_raises(Pug::Error) { profiles.list(timeout: "60").to_a }
     assert_raises(Pug::Error) { profiles.list({ include_bots: true }, page_token: "t").to_a }
   end

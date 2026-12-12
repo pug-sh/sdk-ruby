@@ -69,6 +69,10 @@ pug.close
   any other reason (`BatchCreateResponse.dropped_by_reason`) are logged at WARN.
 - **Reads are request/response and do raise** `Pug::Error`: they run in your control flow, so
   you own retry. They are not auto-retried.
+- **The client checks the server first.** Before its first send or read, it asks the server which
+  protocol versions it serves. Against a server that can't serve this release, events and
+  identifies wait in memory and reads raise `Pug::IncompatibleError`; see
+  [Server compatibility](#server-compatibility).
 - **Well-known events** have typed, validated properties; any other `kind` is accepted as a
   custom event with loose properties.
 - **Thread- and fork-safe.** One client can be shared by every thread. A client created before a
@@ -95,7 +99,8 @@ Pug::Client.new(
   on_error: lambda do |error, undelivered|
     # dead-letter sink for undelivered.events and undelivered.identifies, one of them empty:
     # error is a Pug::QueueOverflowError, a Pug::ClosedError, a Pug::Error with a permanent
-    # Connect code (:invalid_argument for ones the server refused), the transient Pug::Error that
+    # Connect code (:invalid_argument for ones the server refused), a Pug::IncompatibleError for
+    # ones still held at close for a server that can't take them, the transient Pug::Error that
     # failed close's last attempt, or the exception a bug raised
   end,
 )
@@ -271,6 +276,21 @@ end
 `Pug::Client.new` raises without an API key, so the guard skips it during the `assets:precompile`
 step of Rails' generated Dockerfile, which boots the app with `SECRET_KEY_BASE_DUMMY=1` and no
 credentials. The client is safe to create before Puma or Unicorn fork their workers.
+
+## Server compatibility
+
+Before it sends or reads, the client asks the server which protocol versions it serves
+(`CheckCompatibility`, a call that carries no API key). Against a server that can't serve this
+release, most often one older than it, events and identifies wait in memory, up to
+`max_queue_size` each, until the server can take them, and reads raise `Pug::IncompatibleError`.
+That is a `Pug::Error` with code `:unimplemented`, and its message, like the line the client logs
+at ERROR while it holds events or identifies, says why and links to
+[compat.pugs.dev](https://compat.pugs.dev). Whatever is still held at `close` goes to `on_error`
+with that error.
+
+If you host pug yourself, upgrade the server before the SDK, and route
+`/public.protocol.v1.ProtocolService/` to it like the other API paths: a proxy that answers 404
+there makes a current server look older, and the client holds everything.
 
 ## Contributing
 

@@ -53,8 +53,11 @@ module Pug
       @pool = Pool.new(@uri)
     end
 
-    def unary(procedure, request, response_class)
-      response = call(procedure, request.class.encode(request), UNARY_CONTENT_TYPE, @timeout) do |http, post|
+    # timeout, in seconds, overrides the client's. keyless leaves the API key off, for a public
+    # procedure.
+    def unary(procedure, request, response_class, timeout: nil, keyless: false)
+      body = request.class.encode(request)
+      response = call(procedure, body, UNARY_CONTENT_TYPE, timeout || @timeout, keyless:) do |http, post|
         http.request(post)
       end
       raise unary_error(response) unless response.code == "200"
@@ -93,13 +96,13 @@ module Pug
 
     private
 
-    def call(procedure, body, content_type, timeout)
+    def call(procedure, body, content_type, timeout, keyless: false)
       post = Net::HTTP::Post.new("#{@base_path}/#{procedure}")
       post["Content-Type"] = content_type
       post["Connect-Protocol-Version"] = "1"
       post["Connect-Timeout-Ms"] = (timeout * 1000).ceil.to_s
       post["User-Agent"] = USER_AGENT
-      post["X-Api-Key"] = @api_key
+      post["X-Api-Key"] = @api_key unless keyless
       post.body = body
       @pool.with(timeout) { |http| yield http, post }
     rescue Timeout::Error => e
@@ -158,7 +161,9 @@ module Pug
       match = CONTENT_TYPE.match(response["Content-Type"].to_s)
       return fallback unless match && match[:json]
 
-      wire_error(parse_json(response.body.to_s), fallback)
+      # A gateway may put a JSON body on its redirect, which names the error and leaves it a redirect.
+      error = wire_error(parse_json(response.body.to_s), fallback)
+      fallback.is_a?(Redirect) ? error.extend(Redirect) : error
     end
 
     def wire_error(json, fallback)
@@ -202,14 +207,15 @@ module Pug
     end
 
     # Net::HTTP doesn't follow redirects, so one means the endpoint is misconfigured, as a 404
-    # does: unimplemented, which nothing retries. A proxy may have answered instead of a Connect
-    # server, so the status gets the redirect target or the start of the body.
+    # does: unimplemented, tagged Redirect. A proxy may have answered instead of a Connect server,
+    # so the status gets the redirect target or the start of the body.
     def http_error(response)
       status = response.code.to_i
       redirect = (300..399).cover?(status)
       detail = redirect ? response["Location"]&.then { |url| "redirected to #{url}" } : snippet(response.body)
       code = redirect ? :unimplemented : HTTP_CODES.fetch(status, :unknown)
-      Error.new(["HTTP #{status}", detail].compact.join(": "), code: code)
+      error = Error.new(["HTTP #{status}", detail].compact.join(": "), code: code)
+      redirect ? error.extend(Redirect) : error
     end
 
     def snippet(body)

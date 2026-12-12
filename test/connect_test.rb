@@ -23,8 +23,10 @@ class ConnectTest < Minitest::Test
     @server&.close
   end
 
-  def serve(&)
-    @server = FakeServer.new(&)
+  # The server answers CheckCompatibility as one serving every package, unless check says
+  # otherwise; with check nil, the handler answers it.
+  def serve(check: compatible, &)
+    @server = FakeServer.new(check: check, &)
   end
 
   def client(path: "", **)
@@ -56,6 +58,24 @@ class ConnectTest < Minitest::Test
     assert_equal %w[purchase user_42], [event.kind, event.distinct_id]
     assert_equal 9.99, event.custom_properties["amount"].double_value
     assert_equal "DE", event.auto_properties["$country"].string_value
+  end
+
+  # CheckCompatibility is public: it goes out without the API key, within the client's timeout.
+  def test_the_check_carries_no_api_key
+    serve { ok(EventsV1::BatchCreateResponse.new(accepted: 1)) }
+    pug = client(timeout: 3)
+    pug.track("user_42", "my.custom")
+    assert pug.flush(timeout: 5)
+    checks = @server.checks
+    assert_equal ["/public.protocol.v1.ProtocolService/CheckCompatibility"], checks.map(&:path)
+    headers = checks.first.headers
+    assert_nil headers["x-api-key"]
+    assert_equal ["application/proto", "3000", "pug-ruby/#{Pug::VERSION}"],
+                 headers.values_at("content-type", "connect-timeout-ms", "user-agent")
+    request = Pug::Proto::Public::Protocol::V1::CheckCompatibilityRequest.decode(checks.first.body)
+    assert_equal ["sdk-ruby", Pug::VERSION, Pug::Proto::REQUIRED_MINORS],
+                 [request.sdk, request.sdk_version, request.required_minors.to_h]
+    assert_equal "prv_test", @server.next_request.headers["x-api-key"]
   end
 
   def test_durations_go_out_as_durations
@@ -243,7 +263,8 @@ class ConnectTest < Minitest::Test
     serve { [statuses.shift, { "Content-Type" => "text/plain" }, "nope"] }
     pug = client
     table.each do |status, code|
-      assert_equal code, assert_raises(Pug::Error) { pug.activity.filter_schema }.code, "HTTP #{status}"
+      error = assert_raises(Pug::Error) { pug.activity.filter_schema }
+      assert_equal [Pug::Error, code], [error.class, error.code], "HTTP #{status}"
     end
   end
 
@@ -308,7 +329,8 @@ class ConnectTest < Minitest::Test
     error = assert_raises(Pug::Error) { pug.activity.filter_schema }
     assert_equal :deadline_exceeded, error.code
     assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.9
-    assert_equal "200", @server.next_request.headers["connect-timeout-ms"]
+    # The read gets what is left of the timeout once the gate lets it run.
+    assert_includes 100..200, @server.next_request.headers["connect-timeout-ms"].to_i
   end
 
   def stream_response(*pages, end_stream: {})
@@ -412,7 +434,10 @@ class ConnectTest < Minitest::Test
     seen.clear
     pug.profiles.list(timeout: 5, &slow)
     assert_equal %w[p0 p1 p2], seen
-    assert_equal(%w[200 5000], @server.requests.map { |request| request.headers["connect-timeout-ms"] })
+    first, second = @server.requests.map { |request| request.headers["connect-timeout-ms"].to_i }
+    # Each stream gets what is left of its timeout once the gate lets it run, the first after the check.
+    assert_includes 100..200, first
+    assert_includes 4900..5000, second
   end
 
   # Most of the way from an HTTP status to a dead letter or a retry.
@@ -453,5 +478,34 @@ class ConnectTest < Minitest::Test
     first, second = @server.requests
     assert_equal first.body, second.body
     assert pug.close(timeout: 5)
+  end
+
+  # A redirect answers unimplemented, which a send takes to the gate. The check, asked again, is
+  # redirected too, and a redirected check is a failure rather than an answer, so the batch is
+  # kept; it goes once the server stops redirecting.
+  def test_a_redirected_send_is_kept
+    redirect = false
+    serve(check: nil) do |request|
+      next [301, { "Location" => "https://elsewhere.example/" }, ""] if redirect
+      next ok(compatible) if request.path.end_with?("/CheckCompatibility")
+
+      ok(EventsV1::BatchCreateResponse.new(accepted: 1))
+    end
+    failures = Queue.new
+    pug = client(on_error: ->(error, lost) { failures << [error, lost] })
+    pug.track("u", "first")
+    assert pug.flush(timeout: 5)
+    redirect = true
+    pug.track("u", "second")
+    pug.flush(timeout: 5)
+    moved = "Pug::Error: unimplemented: HTTP 301: redirected to https://elsewhere.example/"
+    assert_equal ["[Pug SDK] CheckCompatibility failed, will retry: #{moved}",
+                  "[Pug SDK] Unimplemented error sending 1 event, will retry: #{moved}"], logs.warnings
+    redirect = false
+    assert pug.close(timeout: 5)
+    assert_empty failures
+    sends = @server.requests.select { |request| request.path.end_with?("/BatchCreate") }
+    assert_equal([%w[first], %w[second], %w[second]],
+                 sends.map { |send| EventsV1::BatchCreateRequest.decode(send.body).events.map(&:kind) })
   end
 end

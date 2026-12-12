@@ -7,6 +7,7 @@ require_relative "batcher"
 require_relative "connect"
 require_relative "errors"
 require_relative "event_builder"
+require_relative "gate"
 require_relative "log"
 require_relative "reads"
 require_relative "rpc"
@@ -30,9 +31,12 @@ module Pug
     # How many refused items an error names with their violations, as in sdk-node and sdk-go.
     MAX_REFUSED_NAMED = 3
 
+    # Names this SDK to CheckCompatibility, and in the compatibility page's links.
+    SDK_NAME = "sdk-ruby"
+
     class NotSerializable < StandardError; end
     OMITTED = Object.new.freeze
-    private_constant :NotSerializable, :OMITTED
+    private_constant :SDK_NAME, :NotSerializable, :OMITTED
 
     attr_reader :profiles, :activity, :insights
 
@@ -45,7 +49,7 @@ module Pug
         raise ArgumentError, "[Pug SDK] api_key must be printable ASCII without spaces (check for a trailing newline)"
       end
       unless api_key.start_with?("prv_")
-        raise ArgumentError, "[Pug SDK] api_key must be a private key (prv_…) for the server SDK"
+        raise ArgumentError, "[Pug SDK] api_key must be a private key (prv_...) for the server SDK"
       end
       raise ArgumentError, "[Pug SDK] on_error must be callable" unless on_error.nil? || on_error.respond_to?(:call)
       unless on_error.nil? || takes_two?(on_error)
@@ -63,22 +67,29 @@ module Pug
       end
 
       @log = Log.new(logger)
-      @connect = Connect.new(endpoint, api_key, timeout: resolve_timeout(timeout))
+      timeout = resolve_timeout(timeout)
+      @connect = Connect.new(endpoint, api_key, timeout: timeout)
       @rpc = RPC.new(@connect)
+      check = ->(request) { @rpc.unary(:check_compatibility, request) }
+      @gate = Gate.new(call: check, sdk: SDK_NAME, version: VERSION, required_minors: Proto::REQUIRED_MINORS,
+                       timeout: timeout, log: @log)
       @events = EventBuilder.new(@log)
       # Resolved once, so a bad setting warns once rather than once per queue.
       batch = Batcher.resolve(batch, @log)
       on_events = on_error && ->(error, events) { on_error.call(error, Undelivered.new(events:)) }
       on_identifies = on_error && ->(error, identifies) { on_error.call(error, Undelivered.new(identifies:)) }
-      @event_queue = Batcher.new(method(:send_events), batch, on_events, @log)
-      @identify_queue = Batcher.new(method(:send_identifies), batch, on_identifies, @log, noun: Batcher::IDENTIFIES)
+      events_gate = queue_gate(:batch_create, Batcher::EVENTS, batch)
+      identifies_gate = queue_gate(:batch_identify, Batcher::IDENTIFIES, batch)
+      @event_queue = Batcher.new(method(:send_events), batch, on_events, @log, gate: events_gate)
+      @identify_queue = Batcher.new(method(:send_identifies), batch, on_identifies, @log,
+                                    noun: Batcher::IDENTIFIES, gate: identifies_gate)
       @close_lock = Mutex.new
       @unbatched = false
       @session_id = SecureRandom.uuid_v7
       @closed = false
-      @profiles = Profiles.new(@rpc)
-      @activity = Activity.new(@rpc)
-      @insights = Insights.new(@rpc)
+      @profiles = Profiles.new(@rpc, @gate)
+      @activity = Activity.new(@rpc, @gate)
+      @insights = Insights.new(@rpc, @gate)
     end
 
     def track(distinct_id, kind, properties = OMITTED, options = nil, **keywords)
@@ -93,7 +104,10 @@ module Pug
 
       event, bytesize = @events.build(kind, session(options["session_id"]), distinct_id, properties,
                                       timestamp: options["timestamp"], location: options["location"])
-      @event_queue.enqueue(event, bytesize) if event
+      if event
+        @gate.prefetch
+        @event_queue.enqueue(event, bytesize)
+      end
       nil
     rescue StandardError => e
       @log.error("Unexpected error in track(#{kind.inspect}): #{Log.describe(e)}")
@@ -120,6 +134,7 @@ module Pug
                           "(limit #{MAX_IDENTIFY_BYTES})")
       end
 
+      @gate.prefetch
       @identify_queue.enqueue(request, bytesize)
       nil
     rescue NotSerializable => e
@@ -134,11 +149,12 @@ module Pug
       waiters.map { |waiter| !waiter.pop(timeout: remaining(deadline)).nil? }.all?
     end
 
-    # Concurrent closes can't each own one queue: the second waits on the first's timeout.
+    # Concurrent closes can't each own one queue: the second waits on the first's timeout. The
+    # deadline also bounds each queue's last wait for the gate.
     def close(timeout: nil)
       @closed = true
       deadline = wait_deadline(timeout, "close")
-      firsts = @close_lock.synchronize { queues.map(&:start_close) }
+      firsts = @close_lock.synchronize { queues.map { |queue| queue.start_close(deadline) } }
       queues.zip(firsts).map { |queue, first| queue.finish_close(first, deadline) }.all?
     ensure
       @connect.close
@@ -230,6 +246,9 @@ module Pug
     end
 
     def queues = [@event_queue, @identify_queue]
+
+    # A queue's view of the gate, deciding on the package of the procedure the queue sends.
+    def queue_gate(procedure, noun, batch) = @gate.queue(RPC.package(procedure), noun, batch[:max_queue_size])
 
     # From on_error, waiting could deadlock on the other queue's sender, itself in on_error.
     def wait_deadline(timeout, method)

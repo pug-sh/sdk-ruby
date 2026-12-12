@@ -9,8 +9,8 @@ Internal guide for working on `sdk-ruby`. End-user docs live in the [README](../
 - **[Minitest](https://github.com/minitest/minitest)** + **Rake**: tests (`bundle exec rake test`).
 - **[RuboCop](https://rubocop.org)**: lint and format (see `.rubocop.yml`).
 - **[debride](https://github.com/seattlerb/debride)**: dead code (see [Dead code](#dead-code)).
-- **[buf](https://buf.build/docs/installation)** 1.73 and **protoc** 36.1: re-vendor and
-  regenerate the protobuf code. Only needed when updating protos.
+- **[buf](https://buf.build/docs/installation)** 1.75.0 or newer and **protoc** 36.1: re-vendor
+  and regenerate the protobuf code. Only needed when updating protos.
 
 ## Protobuf types (vendored)
 
@@ -21,14 +21,14 @@ the same allowlist as sdk-node and sdk-go and normally the same commit. See the 
 
 | Command             | What it does                                                                                                                             |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `make sync-protos`  | `buf export buf.build/pugsh/pug:$(PROTO_COMMIT)` (read-only) → `proto/` mirror, allowlisted to the SDK packages (incl. the server-only `shared/**`). Needs BSR network. |
-| `make protos`       | `buf generate` → `lib/pug/gen/`, then rewrites its requires (below). Offline.                                                           |
+| `make sync-protos`  | `buf export buf.build/pugsh/pug:$(PROTO_COMMIT)` (read-only) into the `proto/` mirror, allowlisted to the SDK packages (incl. the server-only `shared/**` and `public/protocol/v1`). Needs BSR network. |
+| `make protos`       | `buf generate` into `lib/pug/gen/`, then rewrites its requires and fills in the protocol minors (both below). Offline.                   |
 | `make proto-latest` | Print the newest commit on the module's `main` branch (to bump `PROTO_COMMIT`).                                                          |
 
 To take a newer schema: run `make proto-latest`, set `PROTO_COMMIT` in the `Makefile`, then
-`make sync-protos && make protos`, run the tests, and review + commit the `proto/` and
-`lib/pug/gen/` diff. Builds and CI never touch the BSR: they load the committed snapshot, and CI
-fails if a fresh `make protos` differs from it.
+`make sync-protos && make protos`, run the tests, and review + commit the `proto/`, `lib/pug/gen/`
+and `protocol.json` diff. Builds and CI never touch the BSR: they load the committed snapshot, and
+CI fails if a fresh `make protos` differs from it.
 
 Things specific to Ruby codegen:
 
@@ -47,6 +47,20 @@ As in sdk-go, a program that loads two copies of the pug protos (this gem alongs
 generated from the monorepo, say) fails at load: protobuf refuses a second registration of the
 same `.proto` file.
 
+`public/protocol/v1` holds `CheckCompatibility` and pug's version table. `make protos` generates
+the service and its messages (`Pug::Proto::Public::Protocol::V1`) but not the table: `table.proto`
+and the `FileOptions` extension it sets (`public.protocol.v1.packages`, field 52001, in the range
+set aside for in-house use) stay out of `lib/pug/gen/`. Ruby's descriptor pool is process-wide and
+refuses a second extension with the same number on the same message, so a generated extension would
+stop an app that defines its own field 52001 on `FileOptions` from loading the gem.
+`scripts/gen_protocol.rb` reads the table from `buf build`'s JSON image instead, fills in the minor
+of each package `protocol.json` requires, and writes them to `lib/pug/gen/required_minors.rb` as
+`Pug::Proto::REQUIRED_MINORS`, which the client sends as `required_minors`; CI fails when either
+drifts from the vendored protos. A new package the client calls goes in `protocol.json`'s
+`requires`, then `make protos`: `test/required_minors_test.rb` fails while a procedure in
+`RPC::PROCEDURES` calls a package missing from it. Filtering the extension out of an Edition 2024
+file takes buf 1.75.0 or newer, the version CI pins: 1.73.0 refuses it.
+
 ## Well-known events
 
 Like sdk-go, there is no generated registry: `lib/pug/well_known.rb` builds the catalog at load
@@ -56,9 +70,9 @@ google-protobuf's extension API (`Pug::Proto.extension("common.events.v1.kind").
 
 - **Filter policy** (same as sdk-node): an event is well-known here if its
   `(common.events.v1.platforms)` option contains `PLATFORM_SERVER` **or** is unset.
-- `test/fixtures/well_known_events.golden` lists the catalog (`kind` → message) and is identical
-  to sdk-go's. A proto sync that adds, drops or re-targets an event fails the tests until the
-  change is reviewed and accepted with `UPDATE_GOLDEN=1 bundle exec rake test`.
+- `test/fixtures/well_known_events.golden` lists the catalog (each `kind` and its message) and is
+  identical to sdk-go's. A proto sync that adds, drops or re-targets an event fails the tests until
+  the change is reviewed and accepted with `UPDATE_GOLDEN=1 bundle exec rake test`.
 
 ## Validation
 
@@ -88,12 +102,47 @@ sdk-node. It mirrors connect-es where it matters: `Connect-Timeout-Ms`, the HTTP
 table, JSON error bodies, end-of-stream errors, and the protocol-error codes. Network failures map
 to `unavailable` and timeouts to `deadline_exceeded`, so the batcher retries them. `Net::HTTP`
 doesn't follow redirects, as the clients under connect-es and connect-go do, so a 3xx maps to
-`unimplemented`, like a 404, and is never retried; an error response without a Connect body keeps
-its `Location` or the start of its body in the message, since a proxy may have sent it.
+`unimplemented`, like a 404; an error response without a Connect body keeps its `Location` or the
+start of its body in the message, since a proxy may have sent it. A read raises that error. A send
+answered `unimplemented` makes the batcher ask `CheckCompatibility` again before it gives up on the
+batch, and a redirected check counts as a failed one rather than as a server without the check, so
+behind a redirect the batch stays queued and is retried on the gate's failure backoff (see
+[Compatibility check](#compatibility-check)).
 
 Connections are kept alive in a small pool (one per concurrent caller, as `Net::HTTP` isn't
 thread-safe). After a fork the child drops the inherited connections without closing them, even
 in `close`: closing a TLS connection writes to it, and the parent still owns it.
+
+## Compatibility check
+
+`lib/pug/gate.rb` asks `CheckCompatibility` which packages the server serves, and at which minor,
+and decides from the latest answer whether an operation on a package runs. A package served or
+deprecated at its minor in `REQUIRED_MINORS` or later runs, a deprecated one with a warning once
+per process. Anything else holds: a lower minor, a package the answer doesn't list, one disabled or
+removed, a status this release doesn't know, and every package of a server that answers the check
+`unimplemented`, as one that predates it does. A redirect is `unimplemented` too, but `connect.rb`
+tags it, and the gate counts it as a failure instead, since it says the endpoint is misconfigured
+rather than the server old. A failure, an answer that lists no package included, leaves the last
+answer in place; with none, a queue waits out a backoff from 5 seconds, doubling to 5 minutes, and
+a read fails with the call's own error.
+
+Callers share one call at a time, made on a thread of its own and bounded by the client's timeout,
+so a caller that stops waiting never cancels it for the others. The gate runs no timers: once an
+answer is due, the next read or send asks again. A hold is due 5 minutes after its answer, and the
+caller waits for the new one; a package that runs is due an hour after, and the refresh runs in
+the background. A held queue's retry timer is what re-checks its hold. Every interval but the
+refresh is spread by a fifth either way. Without an answer, callers differ:
+
+- **A read** asks, backoff or not, and waits for the answer within its timeout.
+- **A queue's send** asks unless a failure backoff runs.
+- **A closed queue's last decision** asks once, backoff or not, waiting until `close`'s deadline.
+  With an answer it goes on that answer and asks nothing, due or not.
+
+A send answered `unimplemented` contradicts the answer it went on, so the batcher re-asks at once,
+answer or not, and a failed re-ask keeps the batch until the backoff ends.
+
+Each queue sees the gate through a `Gate::QueueView`, which logs a hold at ERROR once, again when
+its facts change, and its end at INFO.
 
 ## Dead code
 
@@ -116,26 +165,27 @@ and a name built at runtime (`public_send(:"has_#{name}?")`) is invisible. Minit
 | `make check`               | `lint`, `deadcode`, `test`, `build`                              |
 | `make ci`                  | `protos`, `check-codegen`, then `check` (what CI runs)           |
 
-`Pug::VERSION` in `lib/pug/version.rb` is the gem's version and is sent with every event as
-`$sdkVersion`. Bump it together with the release tag (`vX.Y.Z`): pushing the tag runs
-`.github/workflows/release.yml`, which checks the tag matches `Pug::VERSION`, runs `make ci` and
-pushes the gem to RubyGems through trusted publishing.
+`Pug::VERSION` in `lib/pug/version.rb` is the gem's version, sent with every event as `$sdkVersion`
+and to `CheckCompatibility`, whose hold messages name it. Bump it together with the release tag
+(`vX.Y.Z`): pushing the tag runs `.github/workflows/release.yml`, which checks the tag matches
+`Pug::VERSION`, runs `make ci` and pushes the gem to RubyGems through trusted publishing.
 
 ## Source layout
 
 | File                    | Responsibility                                                                    |
 | ----------------------- | --------------------------------------------------------------------------------- |
-| `client.rb`             | `Pug::Client`: options, ingestion (`track`/`identify`), lifecycle; the `BatchCreate` sink and the identify sink, which falls back to one `Identify` per item when `BatchIdentify` answers `unimplemented`. Both report the items the server refused as a `Batcher::RefusedError`. `Pug::Undelivered`. |
+| `client.rb`             | `Pug::Client`: options, ingestion (`track`/`identify`), lifecycle; the compatibility gate, and each queue's view of it on the package the queue sends; the `BatchCreate` sink and the identify sink, which falls back to one `Identify` per item when `BatchIdentify` answers `unimplemented`. Both report the items the server refused as a `Batcher::RefusedError`. `Pug::Undelivered`. |
 | `event_builder.rb`      | Builds `Event` protos and validates them with `IncomingEvent`'s rules, as the server does on arrival; maps Ruby values and typed schemas to `PropertyValue`; location. |
-| `batcher.rb`            | Batching transport, one per queue (events, identifies): one sender thread, flush triggers, retry, dead-letter. |
-| `reads.rb`              | `Profiles`/`Activity`/`Insights` read facades and error normalization.            |
-| `rpc.rb`                | The procedure table (path, request and response class per RPC).                   |
+| `batcher.rb`            | Batching transport, one per queue (events, identifies): one sender thread, flush triggers, retry, dead-letter, and the wait while the gate holds its package. |
+| `gate.rb`               | `Pug::Gate`: asks `CheckCompatibility`, decides whether a package's sends and reads run, and words each hold ([Compatibility check](#compatibility-check)). `Gate::QueueView` is one batcher's view of it. |
+| `reads.rb`              | `Profiles`/`Activity`/`Insights` read facades and error normalization; each read asks the gate about its package first. |
+| `rpc.rb`                | The procedure table (path, request and response class per RPC), and the public procedures, sent without the API key (`CheckCompatibility`). |
 | `connect.rb`            | Connect protocol client and connection pool.                                      |
 | `validator.rb`          | protovalidate subset.                                                             |
 | `well_known.rb`         | Well-known event catalog from the proto options.                                  |
 | `proto.rb`              | Loads the generated code; looks up custom options' extensions.                    |
 | `countries.rb`          | ISO 3166-1 alpha-2 set, mirroring the server's `internal/geo`.                    |
-| `errors.rb`, `log.rb`   | `Pug::Error` and its subclasses; the `[Pug SDK]`-prefixed logger wrapper.         |
+| `errors.rb`, `log.rb`   | `Pug::Error` and its subclasses, `IncompatibleError` among them; the `[Pug SDK]`-prefixed logger wrapper. |
 
 ## Behaviour notes (vs sdk-node)
 
@@ -169,6 +219,10 @@ The contract matches sdk-node. sdk-go's deliberate differences carry over:
   `Undelivered#identifies`.
 - **Bad session IDs.** A `session_id` that isn't a hyphenated UUID String is ignored with a
   warning, and the event keeps the client's session instead of being dropped.
+- **First compatibility call.** sdk-node makes its first `CheckCompatibility` call at its first
+  send or read. Here it starts in the background at the first `track` or `identify` that accepts
+  its input, so the first batch usually finds the answer already there. `Pug::Client.new` makes no
+  call, and a read before any of those asks and waits.
 - **Non-finite traits.** A trait holding NaN or Infinity is skipped with a warning, and the rest of
   the identify still goes out.
 
@@ -183,6 +237,12 @@ And some are Ruby's own:
   possibly delivered. The batcher takes one chunk at a time off the buffer for this, so everything
   else is still there to report. Since `timeout` bounds each request rather than a chunk, a slow
   server doesn't cut a fallback chunk short as it does in sdk-go.
+- **A close leaves the compatibility check running.** sdk-go's `Close` cancels a
+  `CheckCompatibility` call in flight and stops refreshing the answer. `Net::HTTP` can't be
+  cancelled from another thread, so here `close` leaves the gate alone: a call in flight runs on,
+  on the gate's own thread, until the client's timeout, and neither `close` nor the process's exit
+  waits for it. Each queue's last wait for an answer ends at `close`'s deadline. Reads keep working
+  after `close`, as in sdk-go, and still refresh an answer that is due.
 - **Waiting from `on_error`.** On a sender thread or a closing one, `flush` and `close` don't wait
   at all: with two queues, what they would wait for, such as the other queue's sender, may be in
   `on_error` waiting on them. `Client#close` starts both batchers' closes under one lock before
@@ -199,7 +259,7 @@ And some are Ruby's own:
   spans and what google-protobuf itself accepts; sdk-node refuses a bare number because
   JavaScript's convention is milliseconds. `{ seconds:, nanos: }` and `Google::Protobuf::Duration`
   work too.
-- **Keys.** A snake_case property or trait key goes out in camelCase (`order_total` →
+- **Keys.** A snake_case property or trait key goes out in camelCase (`order_total` becomes
   `orderTotal`), by protobuf's JSON-name rule, so Ruby's spelling and JavaScript's usual one land
   on one key; sdk-node, sdk-go and sdk-python send keys as given. Only the top level is renamed,
   since a nested Hash is as likely data keyed by ids, and of two keys that come out alike the last
@@ -210,10 +270,12 @@ And some are Ruby's own:
   not epoch milliseconds.
 - **Forks.** A client created before a fork starts empty in the child, with its own sender threads
   and connections; a sender thread exits when idle and restarts on the next item, so an unused
-  client holds no thread.
+  client holds no thread. The compatibility gate keeps its answer, from the same server, and asks
+  again when it must: a call the parent had in flight isn't the child's.
 - **Timeouts.** `timeout` bounds each phase of a request (connect, write, read) and is sent as
   `Connect-Timeout-Ms`, so the server enforces the overall deadline; a streaming `list` is bounded
-  as a whole, the caller's block included, and takes a `timeout:` of its own.
+  as a whole, the caller's block included, and takes a `timeout:` of its own. A read's wait for the
+  compatibility check comes out of the same timeout, and its call gets what is left.
 - **Nested values.** `JSON.generate` writes an object it doesn't know as its `to_s`, so a `Hash`
   or `Array` property, or identify's traits, go through `EventBuilder.json_ready` first: times
   become ISO 8601, other real numbers floats, and anything else is refused.
@@ -223,10 +285,16 @@ And some are Ruby's own:
 
 - Tests run through the real validator over the real generated descriptors, so they exercise the
   actual validation contract.
-- The batcher is driven through a fake sink; client tests stub the RPC layer, and
-  `test/connect_test.rb` runs the SDK against an in-process HTTP server (`TestSupport::FakeServer`),
-  covering the wire format, the API key header, streaming `list`, error mapping, timeouts and the
-  `BatchIdentify` fallback on a server that answers it 404.
+- The batcher is driven through a fake sink and a real gate over a scripted `CheckCompatibility`
+  (`TestSupport::ScriptedCheck`); client tests stub the RPC layer, which answers the check as a
+  server serving every package unless a test scripts it, and `test/connect_test.rb` runs the SDK
+  against an in-process HTTP server (`TestSupport::FakeServer`), covering the wire format, the API
+  key header and its absence on `CheckCompatibility`, streaming `list`, error mapping, timeouts,
+  the `BatchIdentify` fallback on a server that answers it 404, and a redirected send.
+- `test/gate_test.rb` moves the gate's clock and fixes its spread by hand (`clock:`, `random:`),
+  so its re-check, refresh and backoff are tested without sleeping; only the waits for a call are
+  real. `test/compat_test.rb` runs the client against a scripted check: each read and each queue
+  asks about its own package, and a hold reaches reads, the log and `on_error`.
 - The never-raises contract is asserted through `TestSupport::LogCapture`, standing in for
   sdk-node's console spies.
 - `test_accounts_for_every_event` and `test_accounts_for_every_item_through_partial_sends` check

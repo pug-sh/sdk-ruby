@@ -11,8 +11,11 @@ module Pug
     ActivityV1 = Proto::Shared::Activity::V1
     InsightsV1 = Proto::Shared::Insights::V1
     CommonV1 = Proto::Common::V1
+    ProtocolV1 = Proto::Public::Protocol::V1
 
     PROCEDURES = {
+      check_compatibility: ["public.protocol.v1.ProtocolService/CheckCompatibility",
+                            ProtocolV1::CheckCompatibilityRequest, ProtocolV1::CheckCompatibilityResponse],
       batch_create: ["sdk.events.v1.EventsService/BatchCreate", EventsV1::BatchCreateRequest,
                      EventsV1::BatchCreateResponse],
       identify: ["sdk.profiles.v1.ProfilesSDKService/Identify", SdkProfilesV1::IdentifyRequest,
@@ -48,6 +51,9 @@ module Pug
                                  InsightsV1::GetPropertyValuesRequest, InsightsV1::GetPropertyValuesResponse]
     }.freeze
 
+    # Public procedures, called without the API key.
+    KEYLESS = %i[check_compatibility].freeze
+
     def self.request(name, request)
       klass = PROCEDURES.fetch(name)[1]
       case request
@@ -58,13 +64,20 @@ module Pug
       end
     end
 
+    # The proto package of a procedure's service, the unit CheckCompatibility versions.
+    def self.package(name)
+      PROCEDURES.fetch(name)[0].split("/").first.rpartition(".").first
+    end
+
     def initialize(connect)
       @connect = connect
     end
 
-    def unary(name, request)
+    # timeout, in seconds, overrides the client's.
+    def unary(name, request, timeout: nil)
       path, _, response = PROCEDURES.fetch(name)
-      @connect.unary(path, self.class.request(name, request), response)
+      request = self.class.request(name, request)
+      @connect.unary(path, request, response, timeout: timeout, keyless: KEYLESS.include?(name))
     end
 
     def stream(name, request, timeout: nil, &)

@@ -5,7 +5,9 @@ require_relative "errors"
 require_relative "rpc"
 
 module Pug
-  # Reads run in the caller's control flow: they raise Pug::Error and are never retried.
+  # Reads run in the caller's control flow: they raise Pug::Error and are never retried. Each
+  # waits first, within its timeout, for the gate to let its package run, and raises
+  # IncompatibleError while the server can't serve it.
   module Reads
     def self.call
       yield
@@ -18,14 +20,16 @@ module Pug
     end
 
     class Facade
-      def initialize(rpc)
+      def initialize(rpc, gate)
         @rpc = rpc
+        @gate = gate
       end
 
       private
 
+      # The call gets what is left of the client's timeout once the gate lets it run.
       def unary(name, request)
-        Reads.call { @rpc.unary(name, request) }
+        Reads.call { @rpc.unary(name, request, timeout: @gate.check(RPC.package(name))) }
       end
     end
   end
@@ -43,9 +47,9 @@ module Pug
       unary(:profiles_delete, { id: id })
     end
 
-    # Auto-paginating: the server streams the pages of one request. The deadline covers the whole
-    # stream, the block's time included; timeout (seconds) overrides the client's. Keywords other
-    # than timeout are the request, given braceless.
+    # Auto-paginating: the server streams the pages of one request. The deadline covers the wait
+    # for the gate and the whole stream, the block's time included; timeout (seconds) overrides
+    # the client's. Keywords other than timeout are the request, given braceless.
     def list(request = nil, timeout: nil, **fields, &block)
       return enum_for(:list, request, timeout: timeout, **fields) unless block
 
@@ -57,7 +61,8 @@ module Pug
           raise ArgumentError, "timeout must be a positive number of seconds, got #{timeout.inspect}"
         end
 
-        @rpc.stream(:profiles_list, request || fields, timeout: timeout) { |page| page.profiles.each(&block) }
+        left = @gate.check(RPC.package(:profiles_list), timeout: timeout)
+        @rpc.stream(:profiles_list, request || fields, timeout: left) { |page| page.profiles.each(&block) }
       end
     end
 

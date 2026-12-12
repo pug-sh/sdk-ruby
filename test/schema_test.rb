@@ -244,7 +244,8 @@ end
 class ProceduresTest < Minitest::Test
   FILES = [Pug::Proto::Sdk::Events::V1::Event, Pug::Proto::Sdk::Profiles::V1::IdentifyRequest,
            Pug::Proto::Shared::Profiles::V1::Profile, Pug::Proto::Shared::Activity::V1::GetActivityFeedRequest,
-           Pug::Proto::Shared::Insights::V1::QueryRequest].map { |klass| klass.descriptor.file_descriptor.to_proto }
+           Pug::Proto::Shared::Insights::V1::QueryRequest, Pug::Proto::Public::Protocol::V1::CheckCompatibilityRequest]
+          .map { |klass| klass.descriptor.file_descriptor.to_proto }
 
   # The procedure table is hand-written, since Ruby's protobuf generates no service stubs.
   def test_every_procedure_matches_its_service_definition
