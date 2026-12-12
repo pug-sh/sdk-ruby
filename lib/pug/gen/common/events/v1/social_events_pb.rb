@@ -7,7 +7,7 @@ require 'google/protobuf'
 require_relative 'options_pb'
 
 
-descriptor_data = "\n$common/events/v1/social_events.proto\x12\x10\x63ommon.events.v1\x1a\x1e\x63ommon/events/v1/options.proto\"\x1c\n\x0fShareProperties:\t\x82\xb5\x18\x05shareB\xe1\x01\n\x14\x63om.common.events.v1B\x11SocialEventsProtoP\x01ZHgithub.com/pug-sh/pug/internal/gen/proto/common/events/v1;commoneventsv1\xa2\x02\x03\x43\x45X\xaa\x02\x10\x43ommon.Events.V1\xca\x02\x10\x43ommon\\Events\\V1\xe2\x02\x1c\x43ommon\\Events\\V1\\GPBMetadata\xea\x02\x1ePug::Proto::Common::Events::V1b\x08\x65\x64itionsp\xe8\x07"
+descriptor_data = "\n$common/events/v1/social_events.proto\x12\x10\x63ommon.events.v1\x1a\x1e\x63ommon/events/v1/options.proto\"p\n\x0fShareProperties\x12!\n\x0c\x63ontent_type\x18\x01 \x01(\tR\x0b\x63ontentType\x12\x16\n\x06method\x18\x02 \x01(\tR\x06method\x12\x17\n\x07item_id\x18\x03 \x01(\tR\x06itemId:\t\x82\xb5\x18\x05shareB\xe9\x01\n\x14\x63om.common.events.v1B\x11SocialEventsProtoZHgithub.com/pug-sh/pug/internal/gen/proto/common/events/v1;commoneventsv1\xa2\x02\x03\x43\x45X\xaa\x02\x10\x43ommon.Events.V1\xca\x02\x10\x43ommon\\Events\\V1\xe2\x02\x1c\x43ommon\\Events\\V1\\GPBMetadata\xea\x02\x1ePug::Proto::Common::Events::V1\x92\x03\x07\xc2>\x04\x10\x03\x18\x00\x62\x08\x65\x64itionsp\xe9\x07z\"google/protobuf/cpp_features.proto"
 
 pool = ::Google::Protobuf::DescriptorPool.generated_pool
 pool.add_serialized_file(descriptor_data)
