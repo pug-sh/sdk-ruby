@@ -16,7 +16,7 @@ module Pug
   # Builds and validates the Event for a track call. build returns [event, encoded bytesize],
   # or nil, having logged why, when the event must be dropped.
   class EventBuilder
-    LIB = "pug-ruby"
+    LIB = "sdk-ruby"
     PLATFORM = "server"
 
     # PropertyValue.string_value is capped at 1024 code points. A UTF-8 byte count is always at
@@ -146,10 +146,10 @@ module Pug
       return if custom.nil?
 
       auto = {
-        "$lib" => string_value(LIB),
-        "$sdkVersion" => string_value(VERSION),
+        **location_properties(location, kind),
         "$platform" => string_value(PLATFORM),
-        **location_properties(location, kind)
+        "$lib" => string_value(LIB),
+        "$sdkVersion" => string_value(VERSION)
       }
       event = new_event(kind, session_id, distinct_id, auto, custom, timestamp)
       return if event.nil?

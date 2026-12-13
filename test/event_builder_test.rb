@@ -47,11 +47,23 @@ class EventBuilderTest < Minitest::Test
 
   def test_sets_the_sdk_auto_properties
     event = build("my.custom")
-    assert_equal [:string_value, "pug-ruby"], auto(event, "$lib")
+    assert_equal [:string_value, "sdk-ruby"], auto(event, "$lib")
     assert_equal [:string_value, Pug::VERSION], auto(event, "$sdkVersion")
     assert_equal [:string_value, "server"], auto(event, "$platform")
     assert_match(/\A\h{8}-\h{4}-7\h{3}-\h{4}-\h{12}\z/, event.event_id)
     assert_equal UUID, event.session_id
+  end
+
+  def test_an_app_cannot_set_the_sdk_auto_properties
+    %w[$lib $sdkVersion].each do |key|
+      assert_nil build("my.custom", key => "app")
+      assert_match(/custom_properties keys must not start with '\$'/, logs.errors.last)
+    end
+  end
+
+  def test_the_version_matches_the_gemspec
+    gemspec = Gem::Specification.load(File.expand_path("../pug-sh.gemspec", __dir__))
+    assert_equal Pug::VERSION, gemspec.version.to_s
   end
 
   def test_drops_an_event_failing_validation
@@ -264,6 +276,19 @@ class WellKnownEventTest < Minitest::Test
   def test_accepts_json_names_and_string_keys
     event = build("purchase", "productId" => "p1", "amount" => 9.99)
     assert_equal [:string_value, "p1"], custom(event, "productId")
+  end
+
+  def test_sets_the_sdk_auto_properties
+    event = build("purchase", PURCHASE)
+    assert_equal [:string_value, "sdk-ruby"], auto(event, "$lib")
+    assert_equal [:string_value, Pug::VERSION], auto(event, "$sdkVersion")
+  end
+
+  def test_an_app_cannot_set_the_sdk_auto_properties
+    %w[$lib $sdkVersion].each do |key|
+      assert_nil build("purchase", PURCHASE.merge(key => "app"))
+      assert_match(/custom_properties keys must not start with '\$'/, logs.errors.last)
+    end
   end
 
   def test_refuses_a_field_given_under_both_names
