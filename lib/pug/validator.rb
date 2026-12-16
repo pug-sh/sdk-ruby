@@ -85,6 +85,10 @@ module Pug
         ->(event) { !event.distinct_id.start_with?("cookieless-") },
       "!this.distinct_id.startsWith('crawler-')" =>
         ->(event) { !event.distinct_id.start_with?("crawler-") },
+      "this.distinct_id.size() <= 255" =>
+        ->(event) { event.distinct_id.length <= 255 },
+      "this.kind.size() <= 255" =>
+        ->(event) { event.kind.length <= 255 },
       "!has(this.client) || this.kind == 'crawler_request'" =>
         ->(event) { event.client.nil? || event.kind == "crawler_request" },
       "this.kind != 'crawler_request' || (has(this.client) && '$url' in this.auto_properties && " \

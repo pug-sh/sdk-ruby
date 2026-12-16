@@ -83,6 +83,17 @@ class EventBuilderTest < Minitest::Test
     end
   end
 
+  def test_drops_a_distinct_id_or_kind_over_255_characters
+    builder = Pug::EventBuilder.new(Pug::Log.new(logs))
+    event, = builder.build("k" * 255, UUID, "é" * 255)
+    assert_equal ["k" * 255, "é" * 255], [event.kind, event.distinct_id]
+    [["my.custom", "é" * 256, "distinct_id"], ["k" * 256, "user_1", "kind"]].each do |kind, distinct_id, field|
+      event, = builder.build(kind, UUID, distinct_id)
+      assert_nil event, field
+      assert_match(/#{field} must be at most 255 characters/, logs.errors.last)
+    end
+  end
+
   def test_drops_a_kind_outside_the_charset
     assert_nil build("order completed")
     assert_nil build("valid\n$$$")
