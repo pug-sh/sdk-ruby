@@ -132,7 +132,8 @@ A `timeout` that isn't a number waits without one, with a warning.
 `distinct_id` and `external_id` are non-empty Strings, or Integers such as a record's id, sent as
 their decimal string; `session_id`, `anonymous_id` and `device_id` must be Strings. A
 `distinct_id` or `external_id` starting with `cookieless-` or `crawler-`, prefixes the server
-reserves for ids it derives itself, is logged and dropped. Properties go
+reserves for ids it derives itself, is logged and dropped, as is a `distinct_id`, `external_id` or
+event kind over 255 characters. Properties go
 in a Hash, braces optional, and options follow as keywords. Without braces, a key named after an
 option sets that option, so a property with an option's name needs the braces:
 

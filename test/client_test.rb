@@ -377,6 +377,16 @@ class ClientTest < Minitest::Test
     end
   end
 
+  def test_identify_drops_an_external_id_over_255_characters
+    pug = client
+    rpc = stub_rpc(pug)
+    pug.identify("é" * 255)
+    assert_empty logs.errors
+    pug.identify("é" * 256)
+    assert_match(/external_id: value length must be at most 255 characters/, logs.errors.last)
+    assert_equal ["é" * 255], sent_identifies(pug, rpc).map(&:external_id)
+  end
+
   def test_identify_drops_ids_holding_a_nul
     pug = client
     rpc = stub_rpc(pug)
