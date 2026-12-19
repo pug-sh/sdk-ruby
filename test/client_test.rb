@@ -753,8 +753,22 @@ class ReadsTest < Minitest::Test
     profiles.list(include_bots: true).to_a
     profiles.list({ include_bots: true }, timeout: 60).to_a
     profiles.list(timeout: 0.5) { nil }
-    assert_equal [[:profiles_list, { include_bots: true }, nil], [:profiles_list, { include_bots: true }, 60],
-                  [:profiles_list, {}, 0.5]], rpc.recorded
+    bots = ProfilesV1::ListRequest.new(include_bots: true)
+    assert_equal [[:profiles_list, bots, nil], [:profiles_list, bots, 60],
+                  [:profiles_list, ProfilesV1::ListRequest.new, 0.5]], rpc.recorded
+  end
+
+  def test_list_reads_every_page_even_given_page_size_or_page_token
+    rpc = StreamingRPC.new
+    profiles = Pug::Profiles.new(rpc)
+    message = ProfilesV1::ListRequest.new(include_bots: true, page_size: 1, page_token: "t")
+    profiles.list(include_bots: true, page_size: 1, page_token: "t").to_a
+    profiles.list(message).to_a
+    profiles.list(message.dup.freeze).to_a
+    bots = ProfilesV1::ListRequest.new(include_bots: true)
+    assert_equal [[:profiles_list, bots, nil]] * 3, rpc.recorded
+    assert_equal 1, message.page_size
+    assert_equal "t", message.page_token
   end
 
   def test_list_refuses_a_bad_timeout_or_a_request_given_twice

@@ -45,7 +45,7 @@ module Pug
 
     # Auto-paginating: the server streams the pages of one request. The deadline covers the whole
     # stream, the block's time included; timeout (seconds) overrides the client's. Keywords other
-    # than timeout are the request, given braceless.
+    # than timeout are the request, given braceless; its page_size and page_token are ignored.
     def list(request = nil, timeout: nil, **fields, &block)
       return enum_for(:list, request, timeout: timeout, **fields) unless block
 
@@ -57,7 +57,11 @@ module Pug
           raise ArgumentError, "timeout must be a positive number of seconds, got #{timeout.inspect}"
         end
 
-        @rpc.stream(:profiles_list, request || fields, timeout: timeout) { |page| page.profiles.each(&block) }
+        # page_size would end the stream after one page without handing back its next_page_token.
+        message = Google::Protobuf.deep_copy(RPC.request(:profiles_list, request || fields))
+        message.clear_page_size
+        message.clear_page_token
+        @rpc.stream(:profiles_list, message, timeout: timeout) { |page| page.profiles.each(&block) }
       end
     end
 
