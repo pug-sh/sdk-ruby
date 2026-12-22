@@ -14,12 +14,12 @@ never raises, so a tracking call can't take down your request path.
 
 ```ruby
 # Gemfile
-gem "pug-sh", "~> 0.2.1"
+gem "pug-sh", "~> 0.3.2"
 ```
 
 Requires Ruby 3.3 or newer.
 
-`~> 0.2.1` keeps you on the 0.2 minor. Until 1.0, a new minor can change the API or need a newer
+`~> 0.3.2` keeps you on the 0.3 minor. Until 1.0, a new minor can change the API or need a newer
 self-hosted server, so move to the next one on purpose, after reading its release notes. A bare
 `gem "pug-sh"` takes every new release, minors included, at the next `bundle update`.
 
