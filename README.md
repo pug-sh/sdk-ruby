@@ -31,7 +31,7 @@ require "pug"
 pug = Pug::Client.new(api_key: ENV.fetch("PUG_API_KEY"))
 
 # Track an event. distinct_id (who the event is for) comes first, as a server has no ambient user.
-pug.track("user_42", "order.completed", amount: 49.0, currency: "USD")
+pug.track("user_42", "tour_booked", amount: 49.0, currency: "USD")
 
 # Well-known events get their properties type-checked and validated against the event's schema.
 pug.track("user_42", "feature_used", feature_id: "export")
@@ -43,7 +43,7 @@ pug.identify("user_42", email: "ada@example.com", plan: "pro")
 profile = pug.profiles.get_by_external_id("user_42")
 pug.profiles.list.each { |p| puts p.external_id }
 trend = pug.insights.query(
-  spec: { insight_type: :INSIGHT_TYPE_TRENDS, events: [{ event: { kind: "order.completed" } }] },
+  spec: { insight_type: :INSIGHT_TYPE_TRENDS, events: [{ event: { kind: "tour_booked" } }] },
   time_range: { from: Time.now - (30 * 86_400), to: Time.now },
   granularity: :GRANULARITY_DAY,
 )
