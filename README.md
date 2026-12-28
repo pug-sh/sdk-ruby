@@ -174,7 +174,7 @@ bytes (truncated with a warning), and invalid UTF-8 is repaired.
 
 Keys in snake_case are sent in camelCase, so `order_total:` arrives as `orderTotal`, the spelling
 well-known event fields use and JavaScript code usually writes. Any other key, camelCase or not, is
-sent as written, as are the keys inside a nested `Hash`. Pug's Node, Go and Python SDKs send every
+sent as written, as are the keys inside a nested `Hash`. Pug's Node and Go SDKs send every
 key as written, so `order_total` from them stays `order_total`. If two keys come out the same, such
 as `order_total` and `orderTotal`, the last one is sent and the other is dropped with a warning, as
 with `Hash#merge`. Trait keys work the same way.

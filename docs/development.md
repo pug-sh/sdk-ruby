@@ -201,7 +201,7 @@ And some are Ruby's own:
   work too.
 - **Keys.** A snake_case property or trait key goes out in camelCase (`order_total` →
   `orderTotal`), by protobuf's JSON-name rule, so Ruby's spelling and JavaScript's usual one land
-  on one key; sdk-node, sdk-go and sdk-python send keys as given. Only the top level is renamed,
+  on one key; sdk-node and sdk-go send keys as given. Only the top level is renamed,
   since a nested Hash is as likely data keyed by ids, and of two keys that come out alike the last
   wins, as in `Hash#merge`. Well-known properties may be keyed by either name
   (`product_id`/`productId`), and location keys likewise (`postal_code`/`postalCode`).
