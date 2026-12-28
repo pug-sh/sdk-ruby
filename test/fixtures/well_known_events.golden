@@ -1,3 +1,5 @@
+ad_impression common.events.v1.AdImpressionProperties
+ad_spend common.events.v1.AdSpendProperties
 add_to_cart common.events.v1.AddToCartProperties
 api_key_created common.events.v1.ApiKeyCreatedProperties
 api_key_revoked common.events.v1.ApiKeyRevokedProperties
