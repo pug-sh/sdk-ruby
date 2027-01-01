@@ -55,10 +55,9 @@ class EventBuilderTest < Minitest::Test
   end
 
   def test_an_app_cannot_set_the_sdk_auto_properties
-    %w[$lib $sdkVersion].each do |key|
-      assert_nil build("my.custom", key => "app")
-      assert_match(/custom_properties keys must not start with '\$'/, logs.errors.last)
-    end
+    event = build("my.custom", "$lib" => "app", "$sdkVersion" => "9.9.9")
+    assert_equal [:string_value, "sdk-ruby"], auto(event, "$lib")
+    assert_equal [:string_value, Pug::VERSION], auto(event, "$sdkVersion")
   end
 
   def test_the_version_matches_the_gemspec
@@ -98,11 +97,6 @@ class EventBuilderTest < Minitest::Test
     assert_nil build("order completed")
     assert_nil build("valid\n$$$")
     assert_match(/kind: value does not match regex pattern/, logs.errors.last)
-  end
-
-  def test_a_dollar_prefixed_custom_key_drops_the_event
-    assert_nil build("my.custom", "$plan" => "pro")
-    assert_match(/custom_properties keys must not start with '\$'/, logs.errors.last)
   end
 
   def test_drops_non_representable_property_values
@@ -296,10 +290,9 @@ class WellKnownEventTest < Minitest::Test
   end
 
   def test_an_app_cannot_set_the_sdk_auto_properties
-    %w[$lib $sdkVersion].each do |key|
-      assert_nil build("purchase", PURCHASE.merge(key => "app"))
-      assert_match(/custom_properties keys must not start with '\$'/, logs.errors.last)
-    end
+    event = build("purchase", PURCHASE.merge("$lib" => "app", "$sdkVersion" => "9.9.9"))
+    assert_equal [:string_value, "sdk-ruby"], auto(event, "$lib")
+    assert_equal [:string_value, Pug::VERSION], auto(event, "$sdkVersion")
   end
 
   def test_refuses_a_field_given_under_both_names
@@ -451,6 +444,59 @@ class WellKnownEventTest < Minitest::Test
 
   def test_does_not_warn_about_an_unset_duration
     refute_nil build("video_play", video_id: "v1")
+    assert_empty logs.warnings
+  end
+end
+
+# Names starting with $ are auto-properties: an event with one among its custom properties fails
+# validation.
+class ReservedNamesTest < Minitest::Test
+  include EventBuilding
+
+  KINDS = %w[my.custom purchase].freeze
+  SDK_KEYS = %w[$lib $platform $sdkVersion].freeze
+
+  def assert_names(event, auto: SDK_KEYS)
+    refute_nil event, logs.errors.last
+    assert_equal auto, event.auto_properties.keys.sort
+    assert_equal %w[plan], event.custom_properties.keys
+  end
+
+  def test_sends_passive_as_a_boolean_auto_property
+    KINDS.product([true, false], [:$passive, "$passive"]).each do |kind, passive, key|
+      event = build(kind, key => passive, plan: "pro")
+      assert_names event, auto: %w[$lib $passive $platform $sdkVersion]
+      assert_equal [:bool_value, passive], auto(event, "$passive")
+    end
+    assert_empty logs.warnings
+  end
+
+  def test_drops_a_passive_that_is_not_a_boolean_and_keeps_the_event
+    KINDS.product([%w[true String], [1, "Integer"], [{ a: 1 }, "Hash"]]).each do |kind, (mark, type)|
+      assert_names build(kind, "$passive": mark, plan: "pro")
+      assert_equal "[Pug SDK] Property \"$passive\" on event \"#{kind}\" was dropped: " \
+                   "expected true or false, got #{type}", logs.warnings.last
+    end
+    assert_equal 6, logs.warnings.size
+  end
+
+  def test_drops_any_other_such_name_and_keeps_the_event
+    KINDS.product(%w[$plan $Passive $lib]).each do |kind, key|
+      assert_names build(kind, key => true, plan: "pro")
+      assert_equal "[Pug SDK] Property \"#{key}\" on event \"#{kind}\" was dropped: " \
+                   "keys starting with '$' are reserved", logs.warnings.last
+    end
+    assert_equal 6, logs.warnings.size
+  end
+
+  # start_with? raises on a UTF-16 key.
+  def test_knows_such_a_name_in_any_encoding
+    event = build("my.custom", "$passive".encode(Encoding::UTF_16LE) => true, "$plan".b => "pro", plan: "pro")
+    assert_names event, auto: %w[$lib $passive $platform $sdkVersion]
+  end
+
+  def test_says_nothing_of_such_a_name_holding_nil
+    KINDS.each { |kind| assert_names build(kind, "$passive": nil, "$plan": nil, plan: "pro") }
     assert_empty logs.warnings
   end
 end

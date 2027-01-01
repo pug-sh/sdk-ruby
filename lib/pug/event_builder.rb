@@ -35,6 +35,10 @@ module Pug
 
     SNAKE_CASE = /\A[a-z][a-z0-9]*(?:_[a-z0-9]+)+\z/
 
+    # Names starting with $ are auto-properties: an event with one among its custom properties fails
+    # validation. An app may set only this one, for an event that comes while the person isn't there.
+    PASSIVE = "$passive"
+
     INTEGER_RANGES = {
       int32: (-(2**31))..((2**31) - 1),
       sint32: (-(2**31))..((2**31) - 1),
@@ -138,15 +142,13 @@ module Pug
     def build(kind, session_id, distinct_id, properties = nil, timestamp: nil, location: nil)
       kind = utf8(kind.to_s)
       schema = SCHEMAS[kind]
-      custom = if schema
-                 well_known_properties(schema, kind, properties || {})
-               else
-                 custom_properties(properties || {}, kind)
-               end
+      reserved, own = (properties || {}).partition { |key, _| utf8(key.to_s).start_with?("$") }.map(&:to_h)
+      custom = schema ? well_known_properties(schema, kind, own) : custom_properties(own, kind)
       return if custom.nil?
 
       auto = {
         **location_properties(location, kind),
+        **reserved_properties(reserved, kind),
         "$platform" => string_value(PLATFORM),
         "$lib" => string_value(LIB),
         "$sdkVersion" => string_value(VERSION)
@@ -386,6 +388,25 @@ module Pug
         { int_value: value } if INTEGER_RANGES[:int64].cover?(value)
       when :message
         { duration_value: value } if value.is_a?(Duration)
+      end
+    end
+
+    # The app's $passive. Any other reserved name is dropped.
+    def reserved_properties(properties, kind)
+      properties.each_with_object({}) do |(key, value), out|
+        next if value.nil?
+
+        name = utf8(key.to_s)
+        reason = if name != PASSIVE
+                   "keys starting with '$' are reserved"
+                 elsif ![true, false].include?(value)
+                   "expected true or false, got #{type_name(value)}"
+                 end
+        if reason
+          @log.warn("Property \"#{name}\" on event \"#{kind}\" was dropped: #{reason}")
+        else
+          out[name] = { bool_value: value }
+        end
       end
     end
 

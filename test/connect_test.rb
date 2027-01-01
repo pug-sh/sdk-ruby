@@ -70,6 +70,20 @@ class ConnectTest < Minitest::Test
     assert_equal Google::Protobuf::Duration.new(seconds: 12), custom.custom_properties["watched"].duration_value
   end
 
+  def test_passive_goes_out_as_an_auto_property
+    serve { ok(EventsV1::BatchCreateResponse.new(accepted: 3)) }
+    pug = client
+    pug.track("user_42", "sync_done", "$passive": true, plan: "pro")
+    pug.track("user_42", "purchase", amount: 5, "$passive": false)
+    pug.track("user_42", "my.custom", "$passive": "yes", "$plan": "pro", plan: "pro")
+    assert pug.close(timeout: 5)
+    events = EventsV1::BatchCreateRequest.decode(@server.next_request.body).events
+    sent = events.map { |event| [event.kind, event.auto_properties["$passive"]&.to_h, event.custom_properties.keys] }
+    assert_equal [["sync_done", { bool_value: true }, ["plan"]],
+                  ["purchase", { bool_value: false }, ["amount"]],
+                  ["my.custom", nil, ["plan"]]], sent
+  end
+
   def test_events_the_server_refused_go_to_on_error
     serve do
       ok(EventsV1::BatchCreateResponse.new(accepted: 1, dropped: 1, dropped_by_reason: { "invalid_event" => 1 },
