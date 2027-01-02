@@ -61,6 +61,11 @@ invite_accepted common.events.v1.InviteAcceptedProperties
 invite_sent common.events.v1.InviteSentProperties
 invoice_failed common.events.v1.InvoiceFailedProperties
 invoice_paid common.events.v1.InvoicePaidProperties
+mcp_prompt_used common.events.v1.McpPromptUsedProperties
+mcp_resource_read common.events.v1.McpResourceReadProperties
+mcp_tool_called common.events.v1.McpToolCalledProperties
+mcp_tools_listed common.events.v1.McpToolsListedProperties
+mcp_user_input_requested common.events.v1.McpUserInputRequestedProperties
 mfa_disabled common.events.v1.MfaDisabledProperties
 mfa_enabled common.events.v1.MfaEnabledProperties
 notification_clicked common.events.v1.NotificationClickedProperties
