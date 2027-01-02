@@ -771,6 +771,41 @@ class ReadsTest < Minitest::Test
     assert_equal "t", message.page_token
   end
 
+  # A server from before one of these conditions ignores it and lists everybody. One that knows it
+  # sends its counts with the first page, even when there is nobody to list.
+  CONDITIONS = [[:funnel_condition, :funnel_counts, "v0.0.123"], [:path_condition, :path_counts, "v0.0.124"]].freeze
+
+  def test_list_by_a_condition_gives_out_nobody_from_a_server_that_is_too_old
+    everybody = %w[a b].map { |id| ProfilesV1::ListResponse.new(profiles: [{ id: id }]) }
+    CONDITIONS.product([everybody, []]).each do |(condition, _, version), pages|
+      seen = []
+      error = assert_raises(Pug::Error) do
+        Pug::Profiles.new(StreamingRPC.new(pages: pages)).list(condition => {}) { |profile| seen << profile.id }
+      end
+      assert_equal "this Pug server doesn't know #{condition} and would list everybody: " \
+                   "update it to #{version} or later", error.message
+      assert_empty seen
+    end
+  end
+
+  def test_list_by_a_condition_needs_counts_with_the_first_page_only
+    CONDITIONS.each do |condition, counts, _|
+      nobody = [ProfilesV1::ListResponse.new(counts => {})]
+      assert_empty Pug::Profiles.new(StreamingRPC.new(pages: nobody)).list(condition => {}).to_a
+      pages = [ProfilesV1::ListResponse.new(:profiles => [{ id: "a" }], counts => {}),
+               ProfilesV1::ListResponse.new(profiles: [{ id: "b" }])]
+      assert_equal %w[a b], Pug::Profiles.new(StreamingRPC.new(pages: pages)).list(condition => {}).map(&:id)
+    end
+  end
+
+  def test_list_by_a_condition_passes_on_the_error_of_a_server_that_refuses_it
+    CONDITIONS.each do |condition, _, _|
+      refusal = Pug::Error.new("invalid #{condition}", code: :invalid_argument)
+      profiles = Pug::Profiles.new(StreamingRPC.new(error: refusal))
+      assert_same refusal, assert_raises(Pug::Error) { profiles.list(condition => {}).to_a }
+    end
+  end
+
   def test_list_refuses_a_bad_timeout_or_a_request_given_twice
     profiles = Pug::Profiles.new(StreamingRPC.new)
     assert_raises(Pug::Error) { profiles.list(timeout: "60").to_a }

@@ -179,6 +179,13 @@ key as written, so `order_total` from them stays `order_total`. If two keys come
 as `order_total` and `orderTotal`, the last one is sent and the other is dropped with a warning, as
 with `Hash#merge`. Trait keys work the same way.
 
+`"$passive": true` among the properties marks an event that comes while the person isn't there,
+such as a nightly sync that finishes: it counts neither as a visit nor for when they were last
+seen. Pug knows which well-known events are like this, such as `payment_failed`; `false` makes one
+of them count. An older self-hosted server takes the event too, but counts it as activity. Any
+other property whose name starts with `$`, or a `$passive` that isn't `true` or `false`, is
+dropped with a warning, and the event is sent without it.
+
 ### Well-known events
 
 For a well-known kind such as `purchase`, properties are checked against the event's schema.

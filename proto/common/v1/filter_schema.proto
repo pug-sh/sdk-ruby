@@ -17,6 +17,14 @@ export enum PropertySource {
   PROPERTY_SOURCE_AUTO = 1;
   PROPERTY_SOURCE_CUSTOM = 2;
   PROPERTY_SOURCE_PROFILE = 3;
+  // An event property as it was where an event's session began: its value on the session's first page_view or
+  // screen_view. A filter with it holds for every event of the sessions whose first one passes. With $pathname, that is the
+  // page they began on, and with $referrerDomain, $channel or $utmCampaign, where they came from. An event without a session
+  // never passes, whatever the operator. Only filter_groups of insights take it, and the property_filters that a list of
+  // events or people has beside each event's own filters.
+  PROPERTY_SOURCE_SESSION_ENTRY = 4;
+  // The same of where the session ended: the value on its last page_view or screen_view.
+  PROPERTY_SOURCE_SESSION_EXIT = 5;
 }
 
 // PropertyValueType enumerates the storage-side variant types a property key
@@ -49,10 +57,9 @@ export message PropertyKeyMeta {
   string name = 1;
   uint64 count = 2;
   google.protobuf.Timestamp last_seen_at = 3;
-  // For an event property, the value_type it was first seen with
-  // (first-touch), matching the funnel/retention breakdown attribution rule,
-  // so it stays put when values for the same key drift across types. For a
-  // profile property, the type last written longest ago.
+  // For an event property, the value_type it was first seen with, so it stays
+  // put when values for the same key drift across types. For a profile
+  // property, the type last written longest ago.
   PropertyValueType value_type = 4;
 }
 

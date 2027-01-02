@@ -20,10 +20,14 @@ option go_package = "github.com/pug-sh/pug/internal/gen/proto/shared/activity/v1
 service ActivityService {
   // GetActivityFeed returns a paginated, filterable list of events for a user profile.
   // Resolves profile aliases so merged anonymous events are included.
+  // An event with passive set can come while the person isn't there, such as a push that
+  // arrives or a renewed subscription, so it doesn't say when they were last active.
   // Traffic tagged as a bot at ingest is excluded unless include_bots is true.
   rpc GetActivityFeed(GetActivityFeedRequest) returns (GetActivityFeedResponse);
   // GetEventExplorer returns a paginated, filterable list of events across all users
   // in a project. Does not resolve aliases.
+  // An event with passive set can come while the person isn't there, such as a push
+  // that arrives or a renewed subscription. exclude_passive leaves those out.
   // Newest first unless sort or sort_direction says otherwise. Every sort is
   // descending unless sort_direction is ascending, so an event-name sort runs
   // from z to a. Only the time order pages: a sort by event name or by a
@@ -46,6 +50,7 @@ service ActivityService {
   rpc GetPropertyValues(GetPropertyValuesRequest) returns (GetPropertyValuesResponse);
   // GetActivityHeatmap returns per-day event counts for a user profile over a time window.
   // Defaults to the last 60 days when no time_range is provided.
+  // Passive events, which can come while the person isn't there, don't count.
   // Traffic tagged as a bot at ingest is excluded unless include_bots is true.
   rpc GetActivityHeatmap(GetActivityHeatmapRequest) returns (GetActivityHeatmapResponse);
   // GetProfileSessions returns a paginated list of one user profile's sessions,
@@ -55,6 +60,9 @@ service ActivityService {
   // a profile with more events than any one page can hold still lists every
   // session, with exact durations and counts. Resolves profile aliases so merged anonymous events are
   // included.
+  // Passive events, which can come while the person isn't there, belong to no session:
+  // they start none, make none longer and aren't counted in any. When assistant is set, an
+  // AI assistant such as ChatGPT used tools for the person in that session.
   // To page, send the previous response's next_page_token back as page_token; an
   // empty next_page_token means there are no more pages. A token is only valid for
   // the sort it was issued under: to change sort, start again with no page_token.
@@ -64,9 +72,11 @@ service ActivityService {
   // the judgement is per session: a session with any tagged event is omitted whole
   // rather than returned with only its untagged events.
   rpc GetProfileSessions(GetProfileSessionsRequest) returns (GetProfileSessionsResponse);
-  // GetProfileStats returns aggregate statistics, device/browser/location context from the
-  // latest event, per-day heatmap data (last 60 days), and profile properties for a profile.
+  // GetProfileStats returns aggregate statistics, the last known browser, device and place,
+  // per-day heatmap data (last 60 days), and profile properties for a profile.
   // Resolves aliases so merged anonymous events are included.
+  // last_seen and the heatmap leave out passive events, which can come while the person
+  // isn't there, such as a push that arrives. total_events counts them.
   // Traffic tagged as a bot at ingest is excluded unless include_bots is true, so a
   // profile whose events are all bot-tagged omits stats entirely and returns no heatmap
   // days. That is not a NotFound, and profile properties are still returned.
@@ -86,13 +96,23 @@ export message GetActivityFeedRequest {
       "|| this.events.size() <= 1"
       "|| this.events.all(e, e.kind != '' || e.filters.size() > 0)"
   };
+  // Which sessions those are is looked up in the time range, and a day more on either side.
+  option (buf.validate.message).cel = {
+    id: "activity_feed.session_filter_range"
+    message: "a filter by where a session began or ended requires a time range"
+    expression:
+      "this.property_filters.size() > 20 || has(this.time_range)"
+      "|| this.property_filters.all(f, f.source != common.v1.PropertySource.PROPERTY_SOURCE_SESSION_ENTRY"
+      "&& f.source != common.v1.PropertySource.PROPERTY_SOURCE_SESSION_EXIT)"
+  };
   // Required. The profile ID to fetch events for.
   string distinct_id = 1 [(buf.validate.field).required = true];
   // Optional. Filter by session. Empty means all sessions.
   string session_id = 2;
   // Optional. Restrict to events within this time window.
   common.v1.TimeRange time_range = 3;
-  // Optional. Filter by event properties (auto or custom).
+  // Optional. Filter by event properties (auto or custom), and with a time_range also by where an
+  // event's session began or ended (PROPERTY_SOURCE_SESSION_ENTRY and PROPERTY_SOURCE_SESSION_EXIT).
   repeated common.v1.PropertyFilter property_filters = 4 [(buf.validate.field).repeated.max_items = 20];
   // 0 means server default (100). Max 1000.
   int32 page_size = 5 [(buf.validate.field).int32 = {
@@ -102,7 +122,16 @@ export message GetActivityFeedRequest {
   // Opaque cursor from a previous response's next_page_token. Empty for the first page.
   string page_token = 6;
   // Optional. Filter by multiple event types with per-event property filters.
-  repeated common.v1.EventFilter events = 7 [(buf.validate.field).repeated.max_items = 50];
+  repeated common.v1.EventFilter events = 7 [(buf.validate.field).repeated = {
+    max_items: 50
+    items: {
+      cel: {
+        id: "saved_event_only_in_charts"
+        message: "a saved event works only in the events of a trends, segmentation, funnel, or weekday and hour insight"
+        expression: "!this.kind.startsWith('@')"
+      }
+    }
+  }];
   // Optional. Traffic tagged as automated at ingest ($bot, set only on web events
   // from a public key: a known crawler, a datacenter network or headless Chrome's
   // 800x600 screen) is EXCLUDED by default. Set true to include bots.
@@ -120,6 +149,9 @@ export message ActivityEvent {
   google.protobuf.Struct auto_properties = 6;
   // Client-supplied custom properties.
   google.protobuf.Struct custom_properties = 7;
+  // The event can come while the person isn't there. Its sender said so with $passive, or its
+  // kind does, such as notification_received.
+  bool passive = 8;
 }
 
 export message GetActivityFeedResponse {
@@ -148,7 +180,8 @@ export enum EventExplorerSort {
   // with no value come last in both directions. Values sort as stored, so
   // $country sorts by its two-letter code and a flag as the text false or
   // true. $mobile and $bot are stored as false when an event does not set
-  // them, so such an event sorts as false. Ties are newest first.
+  // them, so such an event sorts as false, and $passive is then stored as the
+  // event's kind has it. Ties are newest first.
   EVENT_EXPLORER_SORT_PROPERTY = 3;
 }
 
@@ -199,7 +232,8 @@ export message EventExplorerSortProperty {
         "$utmContent",
         "$pageTitle",
         "$bot",
-        "$bot_reason"
+        "$bot_reason",
+        "$passive"
       ]
     }
   ];
@@ -263,6 +297,15 @@ export message GetEventExplorerRequest {
       "|| !(this.sort_property.property in ['$url', '$pathname', '$referrer', '$pageTitle', '$browserVersion', '$city', '$osVersion'])"
       "|| (has(this.time_range) && this.time_range.to <= this.time_range.from + duration('361h'))"
   };
+  // Which sessions those are is looked up in the time range, and a day more on either side.
+  option (buf.validate.message).cel = {
+    id: "event_explorer.session_filter_range"
+    message: "a filter by where a session began or ended requires a time range"
+    expression:
+      "this.property_filters.size() > 20 || has(this.time_range)"
+      "|| this.property_filters.all(f, f.source != common.v1.PropertySource.PROPERTY_SOURCE_SESSION_ENTRY"
+      "&& f.source != common.v1.PropertySource.PROPERTY_SOURCE_SESSION_EXIT)"
+  };
   // Optional. Filter to a specific user. Empty means all users.
   string distinct_id = 1;
   // Optional. Filter by session. Empty means all sessions.
@@ -271,7 +314,8 @@ export message GetEventExplorerRequest {
   // the properties event_explorer.sort_property_range names requires one of
   // at most 361 hours.
   common.v1.TimeRange time_range = 3;
-  // Optional. Filter by event properties (auto or custom).
+  // Optional. Filter by event properties (auto or custom), and with a time_range also by where an
+  // event's session began or ended (PROPERTY_SOURCE_SESSION_ENTRY and PROPERTY_SOURCE_SESSION_EXIT).
   repeated common.v1.PropertyFilter property_filters = 4 [(buf.validate.field).repeated.max_items = 20];
   // 0 means server default (100). Max 1000, or 200 under any order but time,
   // where the response holds up to page_size events and there is no next
@@ -286,7 +330,16 @@ export message GetEventExplorerRequest {
   // to change it.
   string page_token = 6;
   // Optional. Filter by multiple event types with per-event property filters.
-  repeated common.v1.EventFilter events = 7 [(buf.validate.field).repeated.max_items = 50];
+  repeated common.v1.EventFilter events = 7 [(buf.validate.field).repeated = {
+    max_items: 50
+    items: {
+      cel: {
+        id: "saved_event_only_in_charts"
+        message: "a saved event works only in the events of a trends, segmentation, funnel, or weekday and hour insight"
+        expression: "!this.kind.startsWith('@')"
+      }
+    }
+  }];
   // Optional. Traffic tagged as automated at ingest ($bot, set only on web events
   // from a public key: a known crawler, a datacenter network or headless Chrome's
   // 800x600 screen) is EXCLUDED by default. Set true to include bots.
@@ -297,6 +350,8 @@ export message GetEventExplorerRequest {
   EventExplorerSortDirection sort_direction = 10 [(buf.validate.field).enum = {defined_only: true}];
   // Required with EVENT_EXPLORER_SORT_PROPERTY, and allowed only with it.
   EventExplorerSortProperty sort_property = 11;
+  // Optional. Leaves out passive events.
+  bool exclude_passive = 12;
 }
 
 export message GetEventExplorerResponse {
@@ -325,9 +380,11 @@ export message GetPropertyValuesRequest {
       max_len: 1024
     }
   }];
+  // PROPERTY_SOURCE_AUTO, PROPERTY_SOURCE_CUSTOM or PROPERTY_SOURCE_PROFILE. For a filter by where
+  // a session began or ended, ask for the property's own values.
   common.v1.PropertySource source = 2 [(buf.validate.field) = {
     required: true
-    enum: {defined_only: true, not_in: [0]}
+    enum: {in: [1, 2, 3]}
   }];
   string event_kind = 3 [(buf.validate.field) = {
     string: {
@@ -355,6 +412,7 @@ export message GetActivityHeatmapRequest {
 export message HeatmapDay {
   // Date in YYYY-MM-DD format (UTC).
   string date = 1;
+  // Passive events don't count.
   int64 count = 2;
 }
 
@@ -401,7 +459,8 @@ export message GetProfileSessionsRequest {
   common.v1.TimeRange time_range = 6;
 }
 
-// ProfileSession is one session of a profile, aggregated over every event in it.
+// ProfileSession is one session of a profile, aggregated over every active event in it.
+// Passive ones (ActivityEvent.passive) start no session and make none longer.
 export message ProfileSession {
   string session_id = 1;
   // Time of the session's first event.
@@ -410,13 +469,17 @@ export message ProfileSession {
   google.protobuf.Timestamp ended_at = 3;
   // Events recorded in the session.
   int64 event_count = 4;
-  // Browser name from the session's latest event (e.g. "Chrome"). Empty if unavailable.
+  // Browser name (e.g. "Chrome") from the session's latest event that names a browser, an
+  // OS, a version of either or a device. An event sent by a server usually names none.
+  // Empty if unavailable.
   string browser = 5;
-  // OS name from the session's latest event (e.g. "Mac OS X"). Empty if unavailable.
+  // OS name (e.g. "Mac OS X") from the same event as browser. Empty if unavailable.
   string os = 6;
-  // Device model from the session's latest event (e.g. "iPhone"). Empty for desktop browsers.
+  // Device model (e.g. "iPhone") from the same event as browser. Empty for desktop browsers.
   string device = 7;
-  // Platform from the session's latest event (e.g. "web", "ios"). Empty if unavailable.
+  // Platform (e.g. "web", "ios") from the same event as browser, or from the session's
+  // latest event when none names a browser, an OS, a version of either or a device. Empty
+  // if unavailable.
   string platform = 8;
   // True when EVERY event in the session was tagged as automated at ingest ($bot).
   // Only ever true on a read that set include_bots, since a session with any tagged
@@ -425,6 +488,16 @@ export message ProfileSession {
   // True when the session has a session replay recording. False also when the
   // recordings lookup failed: the rest of the answer is still served.
   bool recorded = 10;
+  // Set when the session is an AI assistant's: it used tools for the person, and every
+  // active event of the session is one of an MCP server's (mcp_tool_called and the like).
+  SessionAssistant assistant = 11;
+}
+
+// SessionAssistant is the AI assistant that a session is of.
+export message SessionAssistant {
+  // What it calls itself, such as "ChatGPT". It can be any text, and is empty
+  // when it doesn't say.
+  string name = 1;
 }
 
 export message GetProfileSessionsResponse {
@@ -441,35 +514,38 @@ export message GetProfileStatsRequest {
   bool include_bots = 2;
 }
 
-// ProfileStats holds aggregate event statistics and device/location context
-// derived from the profile's latest event.
+// ProfileStats holds aggregate event statistics and the profile's last known client and
+// place. The client (browser, OS, the version of each, and device) comes whole from the
+// latest event that names any of it, and so does the place (country, region and city). An
+// event sent by a server usually names neither, and then changes neither.
 export message ProfileStats {
   // Timestamp of the earliest event recorded for this profile.
   google.protobuf.Timestamp first_seen = 1;
-  // Timestamp of the most recent event recorded for this profile.
+  // Timestamp of the most recent active event recorded for this profile. Unset when all of
+  // them are passive.
   google.protobuf.Timestamp last_seen = 2;
-  // Total number of events recorded for this profile.
+  // Total number of events recorded for this profile, passive ones too.
   int64 total_events = 3;
-  // Browser name from the latest event (e.g. "Chrome"). Empty if unavailable.
+  // Browser name of the last known client (e.g. "Chrome"). Empty if unavailable.
   string browser = 4;
-  // Major browser version from the latest event (e.g. "124"). Empty if unavailable.
+  // Major browser version of the last known client (e.g. "124"). Empty if unavailable.
   string browser_version = 5;
-  // OS name from the latest event (e.g. "Mac OS X"). Empty if unavailable.
+  // OS name of the last known client (e.g. "Mac OS X"). Empty if unavailable.
   string os = 6;
-  // Major OS version from the latest event (e.g. "14"). Empty if unavailable.
+  // Major OS version of the last known client (e.g. "14"). Empty if unavailable.
   string os_version = 7;
-  // Device model from the latest event (e.g. "iPhone"). Empty for desktop browsers.
+  // Device model of the last known client (e.g. "iPhone"). Empty for desktop browsers.
   string device = 8;
-  // Country name from the latest event (e.g. "United States"). Empty if unavailable.
+  // Country of the last known place (e.g. "United States"). Empty if unavailable.
   string country = 9;
-  // City name from the latest event (e.g. "San Francisco"). Empty if unavailable.
+  // City of the last known place (e.g. "San Francisco"). Empty if unavailable.
   string city = 10;
 }
 
 export message GetProfileStatsResponse {
   // Not set when the profile has no recorded events in ClickHouse.
   ProfileStats stats = 1;
-  // Per-day event counts for the last 60 days.
+  // Per-day counts of active events for the last 60 days.
   repeated HeatmapDay heatmap = 2;
   // Profile properties set via identify() calls. Includes both auto-properties
   // (prefixed with '$') and custom properties. Not set when no profile record exists in PostgreSQL.
